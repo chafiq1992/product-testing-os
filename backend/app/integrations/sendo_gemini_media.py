@@ -58,11 +58,8 @@ def analyze_listing(photo: bytes, category: str) -> Listing:
 def generate_catalog_image(photo: bytes) -> bytes:
     client, types = _client()
     prompt = (
-        "Edit this source photo into one 1:1 ecommerce catalog product image. Keep every visible item and "
-        "variant with its exact shape, proportions, color, material, functional details, and any genuine "
-        "markings printed on the product. Use a clean white studio background, generous margins, soft light, "
-        "and a natural subtle contact shadow. Remove only background clutter, hands, extraneous stickers, "
-        "loose price tags, and off-product watermarks. Add no products, text, logos, props, or people."
+        "Generate one professional white-background catalog photograph of the product in this reference photo. "
+        "Keep its exact shape, colors, visible variants and markings. Center it in a square crop with soft studio light."
     )
     with client:
         response = client.models.generate_content(
