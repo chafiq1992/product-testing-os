@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from urllib.parse import quote, urljoin
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.sendo_wholesale import fetch_vendor_records, vendor_bearer, vendor_json
@@ -134,13 +134,6 @@ async def list_customers(token: SendoToken, response: Response):
     response.headers["Cache-Control"] = "no-store"
     customers, orders = await asyncio.gather(vendor_rows(token, "customers"), vendor_rows(token, "orders"))
     return {"data": customer_directory(customers, [order_view(row) for row in orders])}
-
-
-@router.get("/payouts")
-async def list_payouts(token: SendoToken, response: Response, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0):
-    response.headers["Cache-Control"] = "no-store"
-    data = await vendor_json("GET", "/payouts", token, params=[("limit", "25"), ("offset", str(offset))])
-    return {"data": data}
 
 
 class StockInput(BaseModel):

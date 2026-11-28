@@ -7,13 +7,12 @@ import {
   TrendingUp, Box, DollarSign, Tag as TagIcon, RefreshCw, Image as ImageIcon,
   Filter, ChevronDown, Calendar, Clock, Layers, X, LogOut, User, Eye, EyeOff,
   ShoppingCart, CheckCircle, Minus, Search, Phone, MapPin, ClipboardList, FileText,
-  CreditCard, AlertCircle, ChevronRight, Edit3, Users, BarChart3, Share2, MessageCircle, Wallet
+  CreditCard, AlertCircle, ChevronRight, Edit3, Users, BarChart3, Share2, MessageCircle
 } from 'lucide-react'
 import ChatInbox from '../../components/chat/ChatInbox'
 import CustomerMerchantTools from '../../components/CustomerMerchantTools'
 import { BatchImagePicker, BatchProgress, type BatchImage } from './BatchProducts'
 import GroceryWorkspace, { GroceryHome } from './grocery/GroceryWorkspace'
-import PayoutsTab from './PayoutsTab'
 import SendoWorkspace, { SendoDirectory, type SendoSend } from './SendoWorkspace'
 import { checkoutFingerprint, clearPendingOrder, pendingOrderId, useWholesaleApi, WholesaleApiContext } from './vendorApi'
 
@@ -1096,7 +1095,6 @@ function Dashboard({
   const mainRef = useRef<HTMLElement | null>(null)
   const lastScrollRef = useRef(0)
   const isChat = activeTab === 'chat'
-  const payoutLabel = lang === 'ar' ? 'الدفعات' : 'Payouts'
   const profileImage = vendor.profile_image || vendor.profileImage || vendor.avatar || ''
 
   // Dynamic bottom island: slide it away on scroll-down, bring it back on scroll-up.
@@ -1149,7 +1147,6 @@ function Dashboard({
       case 'add-new': return grocery ? <GroceryWorkspace key="grocery-stock" vendor={vendor} lang={lang} mode="inventory" initialProducts={products} productsReady={!loadingProducts} onDone={() => setActiveTab('inventory')} onChanged={refreshProducts} /> : <AddNewTab vendor={vendor} onDone={() => { setActiveTab('inventory'); window.setTimeout(refreshProducts, 2500) }} copy={copy} lang={lang} />
       case 'orders': return <OrdersTab vendor={vendor} products={products} initialOrders={orderStats?.all_orders || []} copy={copy} lang={lang} onCreateOrder={() => setActiveTab('create-order')} onAddProduct={() => setActiveTab('add-new')} />
       case 'customers': return <CustomersTab vendor={vendor} copy={copy} lang={lang} />
-      case 'payouts': return sendo ? <PayoutsTab vendorId={vendor.id} lang={lang} /> : null
       default: return <OverviewTab products={products} loading={loadingProducts} orderStats={orderStats} copy={copy} lang={lang} />
     }
   }
@@ -1171,7 +1168,6 @@ function Dashboard({
           <NavItem active={activeTab==='inventory' || activeTab==='add-new'} onClick={()=>setActiveTab('inventory')} icon={<Package size={20}/>} label={copy.inventory} />
           <NavItem active={activeTab==='customers'} onClick={()=>setActiveTab('customers')} icon={<Users size={20}/>} label={copy.customers} />
           <NavItem active={activeTab==='chat'} onClick={()=>setActiveTab('chat')} icon={<MessageCircle size={20}/>} label={copy.chat} />
-          {sendo && <NavItem active={activeTab==='payouts'} onClick={()=>setActiveTab('payouts')} icon={<Wallet size={20}/>} label={payoutLabel} />}
         </div>
         <div className="p-4 border-t border-slate-100">
           <div className="flex items-center gap-3 p-3 bg-blue-50 rounded-xl">
@@ -1323,13 +1319,12 @@ function Dashboard({
       </main>
 
       {/* Mobile Bottom Nav — dynamic island: slides away on scroll-down / inside a chat */}
-      <nav className={`md:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-lg border-t border-slate-200/80 px-3 py-2 flex justify-around items-center z-50 shadow-[0_-8px_30px_rgba(0,0,0,0.08)] transition-transform duration-300 ease-out ${sendo ? '[&>button]:min-w-0 [&>button]:flex-1 [&>button]:px-1 [&>button>svg]:size-6' : ''} ${islandHidden ? 'translate-y-[140%]' : 'translate-y-0'}`}>
+      <nav className={`md:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-lg border-t border-slate-200/80 px-3 py-2 flex justify-around items-center z-50 shadow-[0_-8px_30px_rgba(0,0,0,0.08)] transition-transform duration-300 ease-out ${islandHidden ? 'translate-y-[140%]' : 'translate-y-0'}`}>
         <MobileNavItem active={activeTab==='overview'} onClick={()=>setActiveTab('overview')} icon={<LayoutDashboard size={30}/>} label={copy.home} />
         <MobileNavItem active={activeTab==='orders' || activeTab==='create-order'} onClick={()=>setActiveTab('orders')} icon={<ClipboardList size={30}/>} label={copy.orders} />
         <MobileNavItem active={activeTab==='inventory' || activeTab==='add-new'} onClick={()=>setActiveTab('inventory')} icon={<Package size={30}/>} label={copy.stock} />
         <MobileNavItem active={activeTab==='customers'} onClick={()=>setActiveTab('customers')} icon={<Users size={30}/>} label={copy.customers} />
         <MobileNavItem active={activeTab==='chat'} onClick={()=>setActiveTab('chat')} icon={<MessageCircle size={30}/>} label={copy.chat} />
-        {sendo && <MobileNavItem active={activeTab==='payouts'} onClick={()=>setActiveTab('payouts')} icon={<Wallet size={30}/>} label={payoutLabel} />}
       </nav>
     </div>
   )
@@ -4078,6 +4073,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<'unpaid'|'newest'|'oldest'>('unpaid')
   const [customerFilter, setCustomerFilter] = useState('')
+  const [paymentFilter, setPaymentFilter] = useState('')
   const [expandedOrder, setExpandedOrder] = useState<string|null>(null)
   const [paymentModal, setPaymentModal] = useState<any>(null)
   const [payStatus, setPayStatus] = useState('unpaid')
@@ -4173,6 +4169,9 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
     if (customerFilter) {
       list = list.filter((o: any) => o.customer_name === customerFilter)
     }
+    if (paymentFilter) {
+      list = list.filter(order => (order.is_cancelled || order.cancelled_at ? 'cancelled' : order.payment_status) === paymentFilter)
+    }
     if (sortBy === 'unpaid') {
       const priority: Record<string, number> = { unpaid: 0, partially_paid: 1, paid: 2 }
       list.sort((a: any, b: any) => {
@@ -4187,7 +4186,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
       list.sort((a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
     }
     return list
-  }, [orders, search, customerFilter, sortBy])
+  }, [orders, search, customerFilter, sortBy, paymentFilter])
 
   function openPaymentModal(order: any) {
     setPaymentModal(order)
@@ -4365,6 +4364,17 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
             <option value="">{copy.allCustomers}</option>
             {customers.map(c => <option key={c} value={c}>{c}</option>)}
           </select>
+          {sendo && (
+            <select aria-label={isArabic ? 'حالة الدفع' : 'Payment status'} value={paymentFilter}
+              onChange={event => setPaymentFilter(event.target.value)}
+              className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+              <option value="">{isArabic ? 'كل حالات الدفع' : 'All payment statuses'}</option>
+              <option value="unpaid">{copy.unpaid}</option>
+              <option value="partially_paid">{isArabic ? 'مدفوع جزئيًا' : 'Partially paid'}</option>
+              <option value="paid">{copy.paid}</option>
+              <option value="cancelled">{cancelLabels.cancelled}</option>
+            </select>
+          )}
           <div className="flex bg-slate-100 rounded-xl p-0.5">
             {(['unpaid', 'newest', 'oldest'] as const).map(s => (
               <button key={s} onClick={() => setSortBy(s)}

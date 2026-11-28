@@ -123,7 +123,7 @@ _SENDO_WHOLESALE_RECORD = re.compile(
     r"/api/wholesale/sendo/(?:products/[1-9][0-9]*|customers/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
 )
 _SENDO_WORKSPACE = re.compile(
-    r"/api/wholesale/sendo/workspace/(?:products|orders|customers|payouts|upload-image|analyze-image|generate-image"
+    r"/api/wholesale/sendo/workspace/(?:products|orders|customers|upload-image|analyze-image|generate-image"
     r"|products/[1-9][0-9]*/variants/[1-9][0-9]*/inventory"
     r"|orders/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/(?:payment|status|cancel)"
     r"|product-batches(?:/[0-9a-f]{32}/retry)?)"
