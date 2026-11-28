@@ -11679,6 +11679,13 @@ from app.grocery import router as grocery_router
 app.include_router(grocery_router)
 from app.sendo_wholesale import router as sendo_wholesale_router
 app.include_router(sendo_wholesale_router)
+from app.sendo_wholesale_workspace import router as sendo_wholesale_workspace_router
+from app.sendo_wholesale_media import router as sendo_wholesale_media_router
+from app.sendo_wholesale_batches import router as sendo_wholesale_batches_router
+
+app.include_router(sendo_wholesale_workspace_router)
+app.include_router(sendo_wholesale_media_router)
+app.include_router(sendo_wholesale_batches_router)
 from app.affiliates import router as affiliates_router
 app.include_router(affiliates_router)
 from app.customer_accounts import router as customer_accounts_router

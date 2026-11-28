@@ -6,7 +6,7 @@ import {
   ImageIcon, Play, Pause, Trash2, Loader2, MessageSquare, Circle, Store,
 } from 'lucide-react'
 import {
-  ChatAccount, ChatMessage, Conversation, Me,
+  ChatAccount, ChatMessage, ChatProvider, Conversation, Me,
   registerAccount, searchAccounts, fetchConversations, fetchMessages,
   markRead, sendMessageHttp, uploadMedia, mediaUrl, wsUrl, setChatActor, clearChatActor,
 } from './chatApi'
@@ -79,8 +79,8 @@ function AudioPlayer({ src }: { src: string }) {
   )
 }
 
-function MessageView({ m, mine }: { m: ChatMessage; mine: boolean }) {
-  const url = mediaUrl(m.media_url)
+function MessageView({ m, mine, provider }: { m: ChatMessage; mine: boolean; provider?: ChatProvider }) {
+  const url = mediaUrl(m.media_url, provider)
   return (
     <div className={`flex ${mine ? 'justify-end' : 'justify-start'} px-3`}>
       <div className={`max-w-[78%] rounded-2xl px-3 py-2 shadow-sm text-[15px] leading-snug ${mine ? 'bg-blue-600 text-white rounded-br-sm' : 'bg-white text-slate-800 rounded-bl-sm border border-slate-200'}`}>
@@ -114,8 +114,9 @@ function MessageView({ m, mine }: { m: ChatMessage; mine: boolean }) {
   )
 }
 
-export default function ChatInbox({ me, className = '', heightClass = 'h-[calc(100vh-7rem)]', catalogVendorId, catalogVendorName, framed = true, onActiveConversationChange, initialPeer, hideProductTools = false }: {
+export default function ChatInbox({ me, provider, className = '', heightClass = 'h-[calc(100vh-7rem)]', catalogVendorId, catalogVendorName, framed = true, onActiveConversationChange, initialPeer, hideProductTools = false }: {
   me: Me
+  provider?: ChatProvider
   className?: string
   heightClass?: string
   catalogVendorId?: string
@@ -231,7 +232,7 @@ export default function ChatInbox({ me, className = '', heightClass = 'h-[calc(1
   const connect = useCallback((epoch = connectionEpochRef.current) => {
     if (!meId || epoch !== connectionEpochRef.current) return
     try {
-      const ws = new WebSocket(wsUrl(meId))
+      const ws = new WebSocket(wsUrl(meId, provider))
       wsRef.current = ws
       ws.onopen = () => {
         if (epoch !== connectionEpochRef.current) { ws.close(); return }
@@ -245,18 +246,20 @@ export default function ChatInbox({ me, className = '', heightClass = 'h-[calc(1
         if (epoch !== connectionEpochRef.current) return
         try { handleWsEvent(JSON.parse(e.data)) } catch {}
       }
-      ws.onclose = () => {
+      ws.onclose = e => {
         if (epoch !== connectionEpochRef.current) return
         setConnected(false)
         if (pingRef.current) { window.clearInterval(pingRef.current); pingRef.current = null }
         if (reconnectRef.current) window.clearTimeout(reconnectRef.current)
-        reconnectRef.current = window.setTimeout(() => connect(epoch), 2500)
+        if (!provider || (e.code !== 4401 && e.code !== 4403)) {
+          reconnectRef.current = window.setTimeout(() => connect(epoch), 2500)
+        }
       }
       ws.onerror = () => { try { ws.close() } catch {} }
     } catch {
       if (epoch === connectionEpochRef.current) reconnectRef.current = window.setTimeout(() => connect(epoch), 3000)
     }
-  }, [meId, handleWsEvent])
+  }, [meId, provider, handleWsEvent])
 
   useEffect(() => {
     if (!meId) return
@@ -273,7 +276,7 @@ export default function ChatInbox({ me, className = '', heightClass = 'h-[calc(1
     setOnlineIds(new Set())
     setCatalogTarget(null)
     setPanelProduct(null)
-    setChatActor(meId)
+    setChatActor(meId, provider)
     registerAccount(me).catch(() => {})
     refreshConversations()
     connect(epoch)
@@ -287,7 +290,7 @@ export default function ChatInbox({ me, className = '', heightClass = 'h-[calc(1
       wsRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meId])
+  }, [meId, provider])
 
   // ── Open a conversation ────────────────────────────────────
   const openPeer = useCallback(async (peer: ChatAccount) => {
@@ -585,7 +588,7 @@ export default function ChatInbox({ me, className = '', heightClass = 'h-[calc(1
                 if (msg.type === 'product' || msg.type === 'catalog') {
                   return <ProductBubble key={msg.id} m={msg} mine={mine} onOpenProduct={openProduct} />
                 }
-                return <MessageView key={msg.id} m={msg} mine={mine} />
+                return <MessageView key={msg.id} m={msg} mine={mine} provider={provider} />
               })}
               <div ref={bottomRef} />
             </div>

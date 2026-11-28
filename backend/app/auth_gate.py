@@ -44,7 +44,7 @@ import time
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 log = logging.getLogger("app.auth_gate")
@@ -94,6 +94,7 @@ SELF_VERIFIED_PATHS = frozenset({
     "/api/sendo/admin/connections",
     # The Sendo wholesale bridge delegates vendor credential checks to Sendo.
     "/api/wholesale/sendo/session",
+    "/api/wholesale/sendo/session/logout",
     "/api/wholesale/sendo/products",
     "/api/wholesale/sendo/customers",
     "/api/wholesale/sendo/orders",
@@ -121,6 +122,12 @@ SELF_VERIFIED_PREFIXES = ("/api/confirmation/", "/api/customers/")
 _SENDO_WHOLESALE_RECORD = re.compile(
     r"/api/wholesale/sendo/(?:products/[1-9][0-9]*|customers/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
 )
+_SENDO_WORKSPACE = re.compile(
+    r"/api/wholesale/sendo/workspace/(?:products|orders|customers|payouts|upload-image|analyze-image|generate-image"
+    r"|products/[1-9][0-9]*/variants/[1-9][0-9]*/inventory"
+    r"|orders/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/(?:payment|status|cancel)"
+    r"|product-batches(?:/[0-9a-f]{32}/retry)?)"
+)
 _VENDOR_SCOPED = re.compile(r"^/api/wholesale/vendors/([^/]+)/")
 VENDOR_SHARED_PATHS = frozenset({
     "/api/wholesale/upload-image",
@@ -135,6 +142,11 @@ _CHAT_BODY_IDENTITY = {
     "/api/chat/read": "me",
     "/api/chat/register": "id",
 }
+_SCOPED_CHAT_PATHS = frozenset({
+    "/api/chat/register", "/api/chat/search", "/api/chat/conversations", "/api/chat/messages",
+    "/api/chat/send", "/api/chat/read", "/api/chat/upload",
+})
+_SENDO_CHAT_CATALOG_PATHS = frozenset({"/api/chat/sendo/catalog", "/api/chat/sendo/catalog/product"})
 
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -242,7 +254,7 @@ def classify(path: str) -> str:
         return "public"
     if path in SELF_VERIFIED_PATHS or path.startswith(SELF_VERIFIED_PREFIXES):
         return "self"
-    if _SENDO_WHOLESALE_RECORD.fullmatch(path):
+    if _SENDO_WHOLESALE_RECORD.fullmatch(path) or _SENDO_WORKSPACE.fullmatch(path):
         return "self"
     if _VENDOR_SCOPED.match(path) or path in VENDOR_SHARED_PATHS:
         return "vendor"
@@ -608,20 +620,42 @@ class AuthGateMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] not in ("http", "websocket") or not gate_enabled():
+        if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         method = scope.get("method", "GET").upper() if scope["type"] == "http" else "WEBSOCKET"
         path = scope.get("path") or "/"
         kind = classify(path)
+        headers = _headers(scope)
+        sendo_chat = kind == "chat" and (
+            headers.get("x-chat-provider") == "sendo" or _query(scope).get("provider") == ["sendo"]
+        )
+        if not gate_enabled() and not sendo_chat:
+            return await self.app(scope, receive, send)
         # Customer routes validate their own role/session. Keep login and all
         # cookie-authenticated writes same-origin even before that dispatch.
-        if path.startswith("/api/customers/") and method in _UNSAFE_METHODS and not _origin_ok(_headers(scope)):
+        if path.startswith("/api/customers/") and method in _UNSAFE_METHODS and not _origin_ok(headers):
             return await self._deny(scope, receive, send, 403, "cross_origin_request_blocked")
         if method == "OPTIONS" or kind in ("public", "self"):
             return await self.app(scope, receive, send)
 
-        headers = _headers(scope)
-        who = resolve_principals(headers)
+        # A browser can have independent native, Shopify, customer and operator
+        # sessions. The Sendo inbox only accepts the explicit native identity.
+        native_actor = None
+        if sendo_chat:
+            from app.sendo_wholesale_chat import read_chat_identity
+
+            if (method in _UNSAFE_METHODS or method == "WEBSOCKET") and not _origin_ok(headers):
+                return await self._deny(scope, receive, send, 403, "cross_origin_request_blocked")
+            if not self._scoped_chat_path(path) and path not in _SENDO_CHAT_CATALOG_PATHS:
+                return await self._deny(scope, receive, send, 403, "forbidden")
+            try:
+                native_actor = await read_chat_identity(headers)
+            except HTTPException as exc:
+                return await self._deny(scope, receive, send, exc.status_code, "sendo_chat_unavailable")
+
+        who = resolve_principals(headers) if native_actor is None else {
+            "operator": None, "vendor": None, "via_cookie": False,
+        }
         operator, vendor = who["operator"], who["vendor"]
 
         if (method in _UNSAFE_METHODS or method == "WEBSOCKET") and who["via_cookie"] and not _origin_ok(headers):
@@ -650,7 +684,7 @@ class AuthGateMiddleware:
 
         # Each page supplies an actor hint; it must match a proven session.
         # This also handles a browser signed into merchant and customer roles.
-        actors = []
+        actors = [native_actor.chat_id] if native_actor is not None else []
         for principal in (who.get("customer"), who.get("seller_chat"), vendor):
             if principal:
                 actors.append(str(principal.get("chat_id") or principal.get("sub") or "").strip().lower())
@@ -674,13 +708,20 @@ class AuthGateMiddleware:
         if len(set(claims)) > 1 or claims and claims[0] not in actors:
             return await self._deny(scope, receive, send, 403, "forbidden")
         chat_id = claims[0] if claims else actors[0]
-        scope.setdefault("state", {}).update(chat_actor=chat_id, chat_actors=actors)
-        if chat_id.startswith(("customer:", "seller:")):
-            permitted = {"/api/chat/register", "/api/chat/search", "/api/chat/conversations", "/api/chat/messages",
-                         "/api/chat/send", "/api/chat/read", "/api/chat/upload"}
-            if path not in permitted and not (_CHAT_WS.match(path) or _CHAT_ACCOUNT.match(path) or path.startswith("/chat-media/")):
-                return await self._deny(scope, receive, send, 403, "forbidden")
+        state = scope.setdefault("state", {})
+        state.update(chat_actor=chat_id, chat_actors=actors)
+        if native_actor is not None:
+            state["sendo_chat"] = native_actor
+        elif chat_id.startswith(("customer:", "seller:")) and not self._scoped_chat_path(path):
+            return await self._deny(scope, receive, send, 403, "forbidden")
         return await self.app(scope, receive, send)
+
+    @staticmethod
+    def _scoped_chat_path(path: str) -> bool:
+        return (
+            path in _SCOPED_CHAT_PATHS or bool(_CHAT_WS.fullmatch(path) or _CHAT_ACCOUNT.fullmatch(path))
+            or path.startswith("/chat-media/")
+        )
 
     async def _workspace(self, scope, receive, send, method: str, path: str, session: dict):
         """A Sendo merchant: allowed routes only, its own store only, no env credentials."""

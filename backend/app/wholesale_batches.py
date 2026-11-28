@@ -220,6 +220,11 @@ async def run_batch(batch_id):
     if not claimed:
         return
     token, vendor_id, payload, items = claimed
+    if vendor_id.startswith("sendo-vendor:"):
+        from app.sendo_wholesale_batches import run_claimed_batch
+
+        await run_claimed_batch(batch_id, token, vendor_id, payload, items)
+        return
     heartbeat = asyncio.create_task(_heartbeat(batch_id, token))
     try:
         for item in items:

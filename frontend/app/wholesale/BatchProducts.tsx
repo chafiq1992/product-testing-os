@@ -3,13 +3,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle, Image as ImageIcon, Layers, Loader2, RefreshCw, X } from 'lucide-react'
 
-const API = process.env.NEXT_PUBLIC_API_BASE_URL || ''
+import { useWholesaleApi } from './vendorApi'
 export type BatchImage = { id: string; file: File; preview: string; url?: string; error?: string; status: 'queued' | 'uploading' | 'ready' | 'failed' }
 type BatchJob = { id: string; status: string; total: number; completed: number; failed: number; items: { name: string; image_url: string; status: string; error?: string }[] }
 
 export function BatchImagePicker({ images, onChange, disabled, arabic }: {
   images: BatchImage[]; onChange: React.Dispatch<React.SetStateAction<BatchImage[]>>; disabled: boolean; arabic: boolean
 }) {
+  const { request } = useWholesaleApi()
   const busy = useRef(false)
   const [uploadRevision, setUploadRevision] = useState(0)
   const activeUpload = useRef<AbortController | null>(null)
@@ -41,7 +42,7 @@ export function BatchImagePicker({ images, onChange, disabled, arabic }: {
             body.append('image', image.file)
             // The stable ID makes network retries reuse an upload instead of saving duplicates.
             body.append('upload_id', image.id)
-            const response = await fetch(`${API}/api/wholesale/upload-image`, { method: 'POST', body, signal: controller.signal })
+            const response = await request(`/api/wholesale/upload-image`, { method: 'POST', body, signal: controller.signal })
             const data = await response.json()
             if (!response.ok || !data?.data?.url) throw new Error(String(data?.error || data?.detail || `Upload failed (${response.status})`))
             url = String(data.data.url)
@@ -105,6 +106,7 @@ export function BatchImagePicker({ images, onChange, disabled, arabic }: {
 }
 
 export function BatchProgress({ vendorId, refreshKey, arabic }: { vendorId: string; refreshKey: number; arabic: boolean }) {
+  const { request } = useWholesaleApi()
   const [jobs, setJobs] = useState<BatchJob[]>([])
   const [error, setError] = useState('')
   const [retrying, setRetrying] = useState<string | null>(null)
@@ -115,7 +117,7 @@ export function BatchProgress({ vendorId, refreshKey, arabic }: { vendorId: stri
     async function load() {
       let delay = 5000
       try {
-        const response = await fetch(`${API}/api/wholesale/vendors/${encodeURIComponent(vendorId)}/product-batches`)
+        const response = await request(`/api/wholesale/vendors/${encodeURIComponent(vendorId)}/product-batches`)
         const result = await response.json()
         if (!response.ok || !Array.isArray(result.data)) throw new Error('Status unavailable')
         if (!result.data.some((job: BatchJob) => ['queued', 'running'].includes(job.status))) delay = 30000
@@ -125,12 +127,12 @@ export function BatchProgress({ vendorId, refreshKey, arabic }: { vendorId: stri
     }
     void load()
     return () => { stopped = true; clearTimeout(timer) }
-  }, [vendorId, refreshKey, refresh, arabic])
+  }, [vendorId, refreshKey, refresh, arabic, request])
 
   async function retry(id: string) {
     setRetrying(id)
     try {
-      const response = await fetch(`${API}/api/wholesale/vendors/${encodeURIComponent(vendorId)}/product-batches/${id}/retry`, { method: 'POST' })
+      const response = await request(`/api/wholesale/vendors/${encodeURIComponent(vendorId)}/product-batches/${id}/retry`, { method: 'POST' })
       if (!response.ok) throw new Error('Retry failed')
       setRefresh(value => value + 1)
     } catch { setError(arabic ? 'تعذرت إعادة المحاولة.' : 'Could not retry. Please try again.') }
@@ -151,6 +153,7 @@ export function BatchProgress({ vendorId, refreshKey, arabic }: { vendorId: stri
           {job.failed > 0 && <span className="ml-2 text-amber-700">{arabic ? `${job.failed} تحتاج مراجعة` : `${job.failed} need attention`}</span>}
         </summary>
         {active && <p className="mt-2 text-xs text-slate-500">{arabic ? 'تتم معالجة الصور واحدة تلو الأخرى. يمكنك مغادرة الصفحة.' : 'Processing photos one by one. You can leave this page.'}</p>}
+        {job.status === 'awaiting_sign_in' && <p className="mt-2 text-xs text-amber-700">{arabic ? 'سجّل الدخول مجددًا للمتابعة.' : 'Sign in again to resume this batch.'}</p>}
         <progress aria-label={arabic ? 'تقدم الدفعة' : 'Batch progress'} value={job.completed + job.failed} max={job.total} className="mt-3 h-2 w-full accent-blue-600" />
         <ul className="mt-3 max-h-56 space-y-2 overflow-auto">
           {job.items.map((item, index) => <li key={index} className="flex items-center justify-between gap-3 text-xs">

@@ -1,6 +1,8 @@
 """Same-origin bridge between the vendor portal and Sendo's wholesale API."""
 
+import json
 import os
+import re
 from typing import Annotated, Literal
 from urllib.parse import unquote
 from uuid import UUID
@@ -10,10 +12,29 @@ from fastapi import APIRouter, HTTPException, Path, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from app.auth_gate import _secure_cookie, set_session_cookie
+
 
 router = APIRouter(prefix="/api/wholesale/sendo", tags=["sendo-wholesale"])
 MAX_REQUEST_BYTES = 64 * 1024
 NO_STORE = {"Cache-Control": "no-store"}
+SENDO_VENDOR_COOKIE = "ptos_sendo_vendor"
+SESSION_SECONDS = 8 * 60 * 60
+_TOKEN = re.compile(r"[A-Za-z0-9._-]{1,512}")
+
+
+def vendor_bearer(request: Request) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not _TOKEN.fullmatch(token):
+        raise HTTPException(401, "Vendor sign-in required", headers=NO_STORE)
+    return token
+
+
+def seller_id(identity: dict) -> str:
+    merchant, vendor = identity.get("merchant_id"), identity.get("vendor_id")
+    if type(merchant) is not int or merchant < 1 or type(vendor) is not int or vendor < 1:
+        raise HTTPException(502, "Sendo vendor identity is unavailable", headers=NO_STORE)
+    return f"sendo-vendor:{merchant}:{vendor}"
 
 
 def _sendo_request(
@@ -36,6 +57,74 @@ def _sendo_request(
             timeout=(5, 25),
             allow_redirects=False,
         )
+
+
+async def vendor_json(
+    method: str, path: str, token: str, *, params: list[tuple[str, str]] | None = None,
+    payload: dict | None = None, search: str | None = None,
+) -> dict:
+    if not _TOKEN.fullmatch(token):
+        raise HTTPException(401, "Vendor sign-in required", headers=NO_STORE)
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    if search is not None:
+        headers["X-Wholesale-Search"] = search
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, allow_nan=False).encode()
+    try:
+        remote = await run_in_threadpool(_sendo_request, method, path, headers, params or [], data)
+    except requests.Timeout as error:
+        raise HTTPException(504, "Sendo did not respond in time", headers=NO_STORE) from error
+    except requests.RequestException as error:
+        raise HTTPException(502, "Sendo is temporarily unavailable", headers=NO_STORE) from error
+
+    content_type = remote.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if remote.status_code >= 500 or 300 <= remote.status_code < 400 or content_type != "application/json":
+        raise HTTPException(502, "Sendo is temporarily unavailable", headers=NO_STORE)
+    try:
+        result = remote.json()
+    except ValueError as error:
+        raise HTTPException(502, "Sendo returned an unexpected response", headers=NO_STORE) from error
+    if not isinstance(result, dict):
+        raise HTTPException(502, "Sendo returned an unexpected response", headers=NO_STORE)
+    if remote.status_code >= 400:
+        detail = result.get("detail")
+        if not isinstance(detail, str):
+            detail = "Check the submitted fields" if remote.status_code == 422 else "Sendo could not complete this request"
+        raise HTTPException(remote.status_code, detail, headers=NO_STORE)
+    return result
+
+
+async def read_vendor_session(token: str) -> tuple[dict, str]:
+    identity = await vendor_json("GET", "/session", token)
+    seller_id(identity)
+    if not all(isinstance(identity.get(key), str) for key in ("merchant_name", "vendor_name")):
+        raise HTTPException(502, "Sendo vendor identity is unavailable", headers=NO_STORE)
+    return identity, token
+
+
+async def fetch_vendor_records(
+    token: str, resource: str, *, params: list[tuple[str, str]] | None = None,
+) -> dict:
+    if resource not in ("products", "orders", "customers"):
+        raise ValueError("Unsupported vendor resource")
+    return await vendor_json("GET", f"/{resource}", token, params=params)
+
+
+def _session_cookie(result: Response, request: Request, token: str | None = None):
+    if not 200 <= result.status_code < 300:
+        return result
+    try:
+        identity = json.loads(result.body)
+        seller_id(identity)
+        current = token or identity.get("token", "")
+        if isinstance(current, str) and _TOKEN.fullmatch(current):
+            set_session_cookie(result, request, SENDO_VENDOR_COOKIE, current, SESSION_SECONDS)
+    except (HTTPException, ValueError, AttributeError, TypeError):
+        # Accept responses from a pre-workspace Sendo deployment during rollout.
+        pass
+    return result
 
 
 async def _proxy(request: Request, path: str, *, login: bool = False, listing: bool = False) -> Response:
@@ -97,12 +186,24 @@ async def _proxy(request: Request, path: str, *, login: bool = False, listing: b
 
 @router.post("/session")
 async def start_vendor_session(request: Request) -> Response:
-    return await _proxy(request, "/session", login=True)
+    result = await _proxy(request, "/session", login=True)
+    return _session_cookie(result, request)
 
 
 @router.get("/session")
 async def vendor_session(request: Request) -> Response:
-    return await _proxy(request, "/session")
+    result = await _proxy(request, "/session")
+    return _session_cookie(result, request, vendor_bearer(request))
+
+
+@router.post("/session/logout")
+async def vendor_logout(request: Request) -> Response:
+    token = vendor_bearer(request)
+    response = JSONResponse({"ok": True}, headers=NO_STORE)
+    if request.cookies.get(SENDO_VENDOR_COOKIE) == token:
+        response.delete_cookie(SENDO_VENDOR_COOKIE, path="/", secure=_secure_cookie(request),
+                               httponly=True, samesite="lax")
+    return response
 
 
 @router.get("/{resource}")

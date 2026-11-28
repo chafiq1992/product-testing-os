@@ -1,5 +1,4 @@
-// Catalog data layer — the vendor's in-stock Shopify products, surfaced in chat.
-// Images are Shopify CDN links used directly (never uploaded/downloaded).
+// In-stock products from the signed-in vendor's commerce provider.
 
 import { chatHeaders } from './chatApi'
 
@@ -114,8 +113,16 @@ export function pcsLabel(pcs?: number[]) {
   return `${list[0]}–${list[list.length - 1]} pcs/crate`
 }
 
+function catalogRequest(path: string, params: URLSearchParams) {
+  const headers = chatHeaders()
+  const provider = headers['X-Chat-Provider'] === 'sendo' ? '/sendo' : ''
+  return fetch(`${API}/api/chat${provider}/catalog${path}?${params}`, { credentials: 'include', headers })
+}
+
 export async function fetchCatalog(vendor: string, refresh = false): Promise<Catalog> {
-  const res = await fetch(`${API}/api/chat/catalog?vendor=${encodeURIComponent(vendor)}${refresh ? '&refresh=1' : ''}`, { credentials: 'include', headers: chatHeaders() })
+  const params = new URLSearchParams({ vendor })
+  if (refresh) params.set('refresh', '1')
+  const res = await catalogRequest('', params)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const { data, error } = await res.json()
   if (error) throw new Error(error)
@@ -124,7 +131,7 @@ export async function fetchCatalog(vendor: string, refresh = false): Promise<Cat
 
 export async function fetchCatalogProduct(vendor: string, id: string): Promise<CatalogProduct | null> {
   try {
-    const res = await fetch(`${API}/api/chat/catalog/product?vendor=${encodeURIComponent(vendor)}&id=${encodeURIComponent(id)}`, { credentials: 'include', headers: chatHeaders() })
+    const res = await catalogRequest('/product', new URLSearchParams({ vendor, id }))
     if (!res.ok) return null
     const { data, error } = await res.json()
     if (error) return null

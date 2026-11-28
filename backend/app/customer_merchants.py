@@ -23,6 +23,12 @@ def fail(message, status=422):
 
 
 def resolve_merchant(kind, account_id, locator=None):
+    if kind == "sendo":
+        from app.sendo_wholesale_chat import linked_merchant
+        merchant = linked_merchant(str(account_id), locator)
+        if not merchant:
+            fail("Merchant is no longer available.", 404)
+        return merchant
     from app import main
     if kind == 'vendor':
         with db.SessionLocal() as session:
@@ -166,6 +172,9 @@ def _wholesale_products(merchant):
 
 
 def catalog(merchant):
+    if merchant['kind'] == 'sendo':
+        from app.sendo_wholesale_shopper import catalog as sendo_catalog
+        return sendo_catalog(merchant)
     if merchant['account_type']=='grocery':
         from app import grocery
         raw=grocery._products(merchant['vendor_id'],merchant['vendor'])
@@ -213,6 +222,9 @@ def _lines(merchant,payload):
 
 
 def place_order(merchant,payload,customer):
+    if merchant['kind'] == 'sendo':
+        from app.sendo_wholesale_shopper import place_order as sendo_order
+        return sendo_order(merchant, payload, customer)
     from app import main
     snapshot,lines=_lines(merchant,payload)
     name=str(payload.get('customer_name') or customer.get('name') or 'Customer').strip()
@@ -267,8 +279,13 @@ def _check_total(payload,total):
         raise HTTPException(422,{'error':'price_changed','message':'Prices changed. Refresh your basket before placing the order.'})
 
 
-def refresh_order(merchant,order_id):
+def refresh_order(merchant,order_id, *, customer_id=None):
     """Read status only; never return another merchant/customer's raw history."""
+    if merchant['kind'] == 'sendo':
+        from app.sendo_wholesale_shopper import refresh_order as sendo_order
+        if not customer_id:
+            return None
+        return sendo_order(merchant, order_id, customer_id)
     if merchant['account_type']=='grocery':
         from app import grocery
         result=grocery.list_orders(merchant['vendor_id'])['data']['all_orders']

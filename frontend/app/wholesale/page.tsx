@@ -7,15 +7,16 @@ import {
   TrendingUp, Box, DollarSign, Tag as TagIcon, RefreshCw, Image as ImageIcon,
   Filter, ChevronDown, Calendar, Clock, Layers, X, LogOut, User, Eye, EyeOff,
   ShoppingCart, CheckCircle, Minus, Search, Phone, MapPin, ClipboardList, FileText,
-  CreditCard, AlertCircle, ChevronRight, Edit3, Users, BarChart3, Share2, MessageCircle
+  CreditCard, AlertCircle, ChevronRight, Edit3, Users, BarChart3, Share2, MessageCircle, Wallet
 } from 'lucide-react'
 import ChatInbox from '../../components/chat/ChatInbox'
 import CustomerMerchantTools from '../../components/CustomerMerchantTools'
 import { BatchImagePicker, BatchProgress, type BatchImage } from './BatchProducts'
 import GroceryWorkspace, { GroceryHome } from './grocery/GroceryWorkspace'
-import SendoWorkspace from './SendoWorkspace'
+import PayoutsTab from './PayoutsTab'
+import SendoWorkspace, { SendoDirectory, type SendoSend } from './SendoWorkspace'
+import { checkoutFingerprint, clearPendingOrder, pendingOrderId, useWholesaleApi, WholesaleApiContext } from './vendorApi'
 
-const API = process.env.NEXT_PUBLIC_API_BASE_URL || ''
 const SEGMENTS = ['Men', 'Women', 'Kids']
 const SEASONS = ['Winter', 'Summer', 'Spring', 'Fall', 'All Season']
 type Lang = 'en' | 'ar'
@@ -658,7 +659,7 @@ const WHOLESALE_TEXT = {
   },
 } as const
 
-type AppCopy = typeof WHOLESALE_TEXT.en
+type AppCopy = { [Key in keyof typeof WHOLESALE_TEXT.en]: string }
 
 const ARABIC_TEXT_OVERRIDES = {
   brandTag: 'منصة إدارة البيع بالجملة',
@@ -893,31 +894,6 @@ function getSegmentLabel(segment: string, lang: Lang) {
 }
 
 // ─── API helpers ─────────────────────────────────────────
-async function apiPost(path: string, body: object) {
-  const res = await fetch(`${API}${path}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-  })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
-}
-async function apiGet(path: string) {
-  const res = await fetch(`${API}${path}`)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
-}
-async function apiPatch(path: string, body: object) {
-  const res = await fetch(`${API}${path}`, {
-    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-  })
-  const result = await res.json()
-  if (!res.ok) {
-    const detail = result.detail || result
-    const labels: Record<string, string> = { payment_status_mismatch: 'The amount does not match the selected payment status.', invalid_payment: 'Enter a valid payment amount within the order total.', order_cancelled: 'This order has been cancelled.' }
-    throw new Error(labels[detail.error] || detail.message || detail.error || `HTTP ${res.status}`)
-  }
-  return result
-}
-
 // ─── Session helpers ─────────────────────────────────────
 function getSession() {
   try {
@@ -972,7 +948,11 @@ export default function WholesalePage() {
   const copy = getAppCopy(lang)
 
   if (loading) return <LoadingScreen copy={copy} />
-  if (sendo) return <SendoWorkspace lang={lang} onLangChange={onLangChange} />
+  if (sendo) return <SendoWorkspace lang={lang} onLangChange={onLangChange} renderWorkspace={(identity, logout, send, request) => (
+    <WholesaleApiContext.Provider value={{ provider: 'sendo', request }}>
+      <Dashboard key={identity.account_id} vendor={identity} onLogout={logout} lang={lang} onLangChange={onLangChange} copy={copy} sendoSend={send} />
+    </WholesaleApiContext.Provider>
+  )} />
   if (!vendor) return <LoginScreen onLogin={onLogin} copy={copy} lang={lang} onLangChange={onLangChange} />
   return <Dashboard key={vendor.account_id || vendor.id} vendor={vendor} onLogout={onLogout} lang={lang} onLangChange={onLangChange} copy={copy} />
 }
@@ -999,6 +979,7 @@ function LoginScreen({
   lang: Lang
   onLangChange: (next: Lang) => void
 }) {
+  const { post: apiPost } = useWholesaleApi()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -1079,18 +1060,23 @@ function LoginScreen({
 // ─── Dashboard Shell ─────────────────────────────────────
 function Dashboard({
   vendor,
+  sendoSend,
   onLogout,
   lang,
   onLangChange,
   copy,
 }: {
   vendor: any
+  sendoSend?: SendoSend
   onLogout: () => void
   lang: Lang
   onLangChange: (next: Lang) => void
   copy: AppCopy
 }) {
+  const { provider, get: apiGet } = useWholesaleApi()
+  const sendo = provider === 'sendo'
   const grocery = vendor.account_type === 'grocery'
+  if (sendo) copy = { ...copy, brand: 'Sendo', portal: vendor.merchant_name, brandTag: lang === 'ar' ? 'بوابة المورّد' : 'Vendor workspace' } as AppCopy
   if (grocery) copy = { ...copy,
     addProduct: lang === 'ar' ? 'إضافة منتج' : 'Add product',
     createOrder: lang === 'ar' ? 'إنشاء طلب' : 'Create order',
@@ -1100,6 +1086,7 @@ function Dashboard({
     chat: lang === 'ar' ? 'المحادثات' : 'Chat',
   } as unknown as AppCopy
   const [activeTab, setActiveTab] = useState('overview')
+  const [showDirectories, setShowDirectories] = useState(false)
   const [products, setProducts] = useState<any[]>([])
   const [loadingProducts, setLoadingProducts] = useState(true)
   const [orderStats, setOrderStats] = useState<any>(null)
@@ -1109,6 +1096,7 @@ function Dashboard({
   const mainRef = useRef<HTMLElement | null>(null)
   const lastScrollRef = useRef(0)
   const isChat = activeTab === 'chat'
+  const payoutLabel = lang === 'ar' ? 'الدفعات' : 'Payouts'
   const profileImage = vendor.profile_image || vendor.profileImage || vendor.avatar || ''
 
   // Dynamic bottom island: slide it away on scroll-down, bring it back on scroll-up.
@@ -1143,7 +1131,7 @@ function Dashboard({
 
   useEffect(() => { refreshProducts(); refreshOrders() }, [vendor.id])
   // Reveal the island and reset scroll tracking whenever the tab changes.
-  useEffect(() => { setNavHidden(false); lastScrollRef.current = 0; if (mainRef.current) mainRef.current.scrollTop = 0 }, [activeTab])
+  useEffect(() => { setShowDirectories(false); setNavHidden(false); lastScrollRef.current = 0; if (mainRef.current) mainRef.current.scrollTop = 0 }, [activeTab])
   // Include products finished by the background queue when returning to stock.
   useEffect(() => { if (activeTab === 'inventory') void refreshProducts() }, [activeTab])
   const isArabic = lang === 'ar'
@@ -1161,6 +1149,7 @@ function Dashboard({
       case 'add-new': return grocery ? <GroceryWorkspace key="grocery-stock" vendor={vendor} lang={lang} mode="inventory" initialProducts={products} productsReady={!loadingProducts} onDone={() => setActiveTab('inventory')} onChanged={refreshProducts} /> : <AddNewTab vendor={vendor} onDone={() => { setActiveTab('inventory'); window.setTimeout(refreshProducts, 2500) }} copy={copy} lang={lang} />
       case 'orders': return <OrdersTab vendor={vendor} products={products} initialOrders={orderStats?.all_orders || []} copy={copy} lang={lang} onCreateOrder={() => setActiveTab('create-order')} onAddProduct={() => setActiveTab('add-new')} />
       case 'customers': return <CustomersTab vendor={vendor} copy={copy} lang={lang} />
+      case 'payouts': return sendo ? <PayoutsTab vendorId={vendor.id} lang={lang} /> : null
       default: return <OverviewTab products={products} loading={loadingProducts} orderStats={orderStats} copy={copy} lang={lang} />
     }
   }
@@ -1182,6 +1171,7 @@ function Dashboard({
           <NavItem active={activeTab==='inventory' || activeTab==='add-new'} onClick={()=>setActiveTab('inventory')} icon={<Package size={20}/>} label={copy.inventory} />
           <NavItem active={activeTab==='customers'} onClick={()=>setActiveTab('customers')} icon={<Users size={20}/>} label={copy.customers} />
           <NavItem active={activeTab==='chat'} onClick={()=>setActiveTab('chat')} icon={<MessageCircle size={20}/>} label={copy.chat} />
+          {sendo && <NavItem active={activeTab==='payouts'} onClick={()=>setActiveTab('payouts')} icon={<Wallet size={20}/>} label={payoutLabel} />}
         </div>
         <div className="p-4 border-t border-slate-100">
           <div className="flex items-center gap-3 p-3 bg-blue-50 rounded-xl">
@@ -1288,7 +1278,8 @@ function Dashboard({
                 avatar: profileImage || '',
                 kind: 'vendor',
               }}
-              catalogVendorId={String(vendor.id || vendor.username || '').toLowerCase()}
+              provider={sendo ? 'sendo' : undefined}
+              catalogVendorId={sendo ? vendor.chat_id : String(vendor.id || vendor.username || '').toLowerCase()}
               catalogVendorName={vendor.name || vendor.username || ''}
             />
           </div>
@@ -1314,19 +1305,31 @@ function Dashboard({
               </button>
             </div>
           )}
-          {(activeTab === 'overview' || activeTab === 'customers') && <div className="mx-auto max-w-6xl"><CustomerMerchantTools key={vendor.account_id || vendor.id} kind="vendor" lang={lang} merchantName={vendor.name || vendor.username} /></div>}
+          {(activeTab === 'overview' || activeTab === 'customers') && <div className="mx-auto max-w-6xl"><CustomerMerchantTools key={vendor.account_id || vendor.id} kind="vendor" provider={sendo ? 'sendo' : undefined} lang={lang} merchantName={vendor.name || vendor.username} /></div>}
+          {sendoSend && ['customers', 'inventory'].includes(activeTab) && (
+            <div className="mx-auto mb-5 max-w-6xl">
+              <button type="button" aria-expanded={showDirectories} onClick={() => {
+                if (showDirectories && activeTab === 'inventory') void refreshProducts()
+                setShowDirectories(!showDirectories)
+              }} className="mb-3 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-blue-700">
+                {activeTab === 'customers' ? (isArabic ? 'إدارة دليل العملاء' : 'Manage customer directory') : (isArabic ? 'تعديل تفاصيل المنتجات' : 'Edit product details')}
+              </button>
+              {showDirectories && <SendoDirectory kind={activeTab === 'customers' ? 'customers' : 'products'} lang={lang} send={sendoSend} />}
+            </div>
+          )}
           {renderContent()}
         </div>
         )}
       </main>
 
       {/* Mobile Bottom Nav — dynamic island: slides away on scroll-down / inside a chat */}
-      <nav className={`md:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-lg border-t border-slate-200/80 px-3 py-2 flex justify-around items-center z-50 shadow-[0_-8px_30px_rgba(0,0,0,0.08)] transition-transform duration-300 ease-out ${islandHidden ? 'translate-y-[140%]' : 'translate-y-0'}`}>
+      <nav className={`md:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-lg border-t border-slate-200/80 px-3 py-2 flex justify-around items-center z-50 shadow-[0_-8px_30px_rgba(0,0,0,0.08)] transition-transform duration-300 ease-out ${sendo ? '[&>button]:min-w-0 [&>button]:flex-1 [&>button]:px-1 [&>button>svg]:size-6' : ''} ${islandHidden ? 'translate-y-[140%]' : 'translate-y-0'}`}>
         <MobileNavItem active={activeTab==='overview'} onClick={()=>setActiveTab('overview')} icon={<LayoutDashboard size={30}/>} label={copy.home} />
         <MobileNavItem active={activeTab==='orders' || activeTab==='create-order'} onClick={()=>setActiveTab('orders')} icon={<ClipboardList size={30}/>} label={copy.orders} />
         <MobileNavItem active={activeTab==='inventory' || activeTab==='add-new'} onClick={()=>setActiveTab('inventory')} icon={<Package size={30}/>} label={copy.stock} />
         <MobileNavItem active={activeTab==='customers'} onClick={()=>setActiveTab('customers')} icon={<Users size={30}/>} label={copy.customers} />
         <MobileNavItem active={activeTab==='chat'} onClick={()=>setActiveTab('chat')} icon={<MessageCircle size={30}/>} label={copy.chat} />
+        {sendo && <MobileNavItem active={activeTab==='payouts'} onClick={()=>setActiveTab('payouts')} icon={<Wallet size={30}/>} label={payoutLabel} />}
       </nav>
     </div>
   )
@@ -1529,6 +1532,7 @@ function OverviewTab({ products, loading, orderStats, copy, lang }: { products: 
 //  INVENTORY TAB
 // ═══════════════════════════════════════════════════
 function InventoryTab({ vendor, products, loading, copy, lang, onAddProduct, onCreateOrder, onInventoryChanged }: { vendor: any; products: any[]; loading: boolean; copy: AppCopy; lang: Lang; onAddProduct?: () => void; onCreateOrder?: () => void; onInventoryChanged?: () => void }) {
+  const { patch: apiPatch } = useWholesaleApi()
   const [search, setSearch] = useState('')
   const [segFilter, setSegFilter] = useState('All')
   const [inventorySort, setInventorySort] = useState<'newest' | 'oldest' | 'quantity'>('newest')
@@ -2069,6 +2073,8 @@ function InventoryTab({ vendor, products, loading, copy, lang, onAddProduct, onC
   )
 }
 function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => void; copy: AppCopy; lang: Lang }) {
+  const { provider, request, post: apiPost } = useWholesaleApi()
+  const sendo = provider === 'sendo'
   const [saving, setSaving] = useState(false)
   const [mode, setMode] = useState<'single' | 'batch'>('single')
   const isBatch = mode === 'batch'
@@ -2099,6 +2105,8 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
   const [catalogImageUrl, setCatalogImageUrl] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [catalogUploading, setCatalogUploading] = useState(false)
+  const [generatingImage, setGeneratingImage] = useState(false)
+  const imageGeneration = useRef(0)
   const [uploadStatus, setUploadStatus] = useState<string | null>(null)
   const [imageFile, setImageFile] = useState<File | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
@@ -2167,7 +2175,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
   async function uploadWholesaleImage(file: File) {
     const fd = new FormData()
     fd.append('image', file)
-    const res = await fetch(`${API}/api/wholesale/upload-image`, { method: 'POST', body: fd })
+    const res = await request(`/api/wholesale/upload-image`, { method: 'POST', body: fd })
     const data = await res.json()
     return data?.data?.url ? String(data.data.url) : ''
   }
@@ -2177,6 +2185,8 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
     const file = e.target.files?.[0]
     if (!file) return
     const version = ++uploadVersion.current
+    imageGeneration.current += 1
+    setGeneratingImage(false)
     analysisVersion.current += 1
     setImageUrl(null)
     setForm(f => ({ ...f, title: '', description: '', segment: '', season: '', collection: '', productType: '', tags: [], colors: [] }))
@@ -2206,6 +2216,8 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
   async function handleCatalogImageCapture(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
+    imageGeneration.current += 1
+    setGeneratingImage(false)
     const reader = new FileReader()
     reader.onload = (ev) => setCatalogImagePreview(ev.target?.result as string)
     reader.readAsDataURL(file)
@@ -2232,9 +2244,11 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
     if (!url) return
     const version = ++analysisVersion.current
     setAnalyzing(true)
+    if (sendo) setSaveMessage(null)
     try {
       const res = await apiPost('/api/wholesale/analyze-image', { image_url: url, target_category: storeType })
       if (version !== analysisVersion.current) return
+      if (sendo && !res?.data?.title) throw new Error('Product copy unavailable')
       if (res?.data) {
         const ai = res.data
         const detectedColors = Array.isArray(ai.colors) ? ai.colors.map((c: any) => String(c).trim()).filter(Boolean) : []
@@ -2245,7 +2259,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
         setForm(f => ({
           ...f,
           title: ai.title || f.title,
-          description: (ai.benefits || []).join('. ') || f.description,
+          description: ai.description || (ai.benefits || []).join('. ') || f.description,
           segment: SEGMENTS.includes(ai.segment) ? ai.segment : f.segment,
           season: SEASONS.includes(ai.season) ? ai.season : f.season,
           collection: typeof ai.collection === 'string' && ai.collection.trim() ? ai.collection.trim() : f.collection,
@@ -2255,13 +2269,37 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
         }))
       }
     } catch {
-      // Keep analysis silent for vendors; they should only see normal upload/create feedback.
+      if (sendo && version === analysisVersion.current) setSaveMessage({
+        type: 'error', text: isArabic ? 'تعذّر إنشاء العنوان والوصف. حاول مرة أخرى أو أدخلهما يدويًا.' : 'Could not generate the title and description. Try again or enter them manually.',
+      })
     } finally {
       if (version === analysisVersion.current) setAnalyzing(false)
     }
   }
 
+  async function generateCatalogImage() {
+    if (!imageUrl || generatingImage) return
+    const version = ++imageGeneration.current
+    setGeneratingImage(true)
+    setSaveMessage(null)
+    try {
+      const result = await apiPost('/api/wholesale/generate-image', { image_url: imageUrl })
+      if (imageGeneration.current !== version) return
+      if (!result.data?.url) throw new Error('Image generation failed')
+      setCatalogImageUrl(result.data.url)
+      setCatalogImagePreview(result.data.url)
+    } catch {
+      if (imageGeneration.current === version) setSaveMessage({
+        type: 'error', text: isArabic ? 'تعذّر إنشاء الصورة. حاول مرة أخرى.' : 'The catalog image could not be generated. Try again.',
+      })
+    } finally {
+      if (imageGeneration.current === version) setGeneratingImage(false)
+    }
+  }
+
   function removeImage() {
+    imageGeneration.current += 1
+    setGeneratingImage(false)
     uploadVersion.current += 1
     analysisVersion.current += 1
     setUploading(false)
@@ -2354,7 +2392,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
         const payload = { shared, images: batchImages.map(i => ({ image_url: i.url, name: i.file.name })) }
         const serialized = JSON.stringify(payload)
         if (submissionRef.current?.payload !== serialized) submissionRef.current = { payload: serialized, id: crypto.randomUUID() }
-        const response = await fetch(`${API}/api/wholesale/vendors/${encodeURIComponent(vendor.id)}/product-batches`, {
+        const response = await request(`/api/wholesale/vendors/${encodeURIComponent(vendor.id)}/product-batches`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, request_id: submissionRef.current.id }),
         })
         const result = await response.json()
@@ -2365,7 +2403,13 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
         setSaveMessage({ type: 'success', text: isArabic ? 'تمت إضافة المنتجات إلى قائمة الانتظار. يمكنك متابعة التقدم أعلاه.' : 'Products queued. You can follow their progress above or leave this page.' })
         return
       }
+      if (sendo) {
+        const serialized = JSON.stringify(reqBody)
+        if (submissionRef.current?.payload !== serialized) submissionRef.current = { payload: serialized, id: crypto.randomUUID() }
+        reqBody.request_id = submissionRef.current.id
+      }
       const res = await apiPost(`/api/wholesale/vendors/${vendor.id}/products`, reqBody)
+      if (!res?.error) submissionRef.current = null
       if (res?.error) { setSaveMessage({ type: 'error', text: `${copy.errorPrefix}: ${res.error}` }); return }
       setSaveMessage({ type: 'success', text: copy.productCreatedSuccess })
       setTimeout(onDone, 650)
@@ -2453,12 +2497,13 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
             {/* AI Analyze Button */}
             <div className="flex flex-col sm:flex-row gap-3">
               <button
+                type="button"
                 onClick={() => handleAnalyzeImage()}
                 disabled={analyzing || !imageUrl}
-                className="hidden"
+                className={sendo ? 'inline-flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-50' : 'hidden'}
               >
-                {analyzing ? <Loader2 className="animate-spin" size={18} /> : <span className="text-lg">🤖</span>}
-                {analyzing ? 'Analyzing...' : 'Analyze with AI'}
+                {analyzing ? <Loader2 className="animate-spin" size={18} /> : <FileText size={18} />}
+                {isArabic ? 'إنشاء العنوان والوصف' : 'Generate title and description'}
               </button>
               <label className="cursor-pointer bg-white hover:bg-slate-50 text-blue-600 px-5 py-3.5 rounded-2xl font-bold shadow-md border border-blue-200 transition-all active:scale-95 flex items-center justify-center gap-2 text-sm">
                 <RefreshCw size={16} />
@@ -2489,6 +2534,13 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
                   />
                 </label>
               </div>
+              {sendo && (
+                <button type="button" onClick={generateCatalogImage} disabled={!imageUrl || generatingImage || catalogUploading}
+                  className="inline-flex items-center gap-2 rounded-xl bg-blue-50 px-3 py-2 text-sm font-bold text-blue-700 disabled:opacity-50">
+                  {generatingImage ? <Loader2 className="animate-spin" size={16} /> : <ImageIcon size={16} />}
+                  {isArabic ? 'إنشاء صورة للكتالوج' : 'Generate catalog image'}
+                </button>
+              )}
               {catalogImagePreview && (
                 <div className="mt-3 flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-2">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -2568,12 +2620,12 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
               <TagIcon size={14} /> {copy.colorsTitle}
             </h3>
             <div className="space-y-4">
-              <div className="hidden">
-                <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1.5">Product Title</label>
+              <div className={sendo ? undefined : 'hidden'}>
+                <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1.5">{isArabic ? 'اسم المنتج' : 'Product Title'}</label>
                 <input type="text" value={form.title} onChange={e => setForm({...form, title: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-sm font-bold outline-none" placeholder="Enter product title" />
               </div>
-              <div className="hidden">
-                <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1.5">Description</label>
+              <div className={sendo ? undefined : 'hidden'}>
+                <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1.5">{isArabic ? 'الوصف' : 'Description'}</label>
                 <textarea value={form.description} onChange={e => setForm({...form, description: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-sm font-medium outline-none resize-none h-24" placeholder="Product description..." />
               </div>
               <div className="hidden grid grid-cols-2 gap-4">
@@ -2830,7 +2882,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
         )}
         <button
           onClick={handleSubmit}
-          disabled={saving || uploading || catalogUploading || (!isBatch && analyzing) || (isBatch && (!batchImages.length || batchImages.some(i => i.status !== 'ready')))}
+          disabled={saving || uploading || catalogUploading || generatingImage || (!isBatch && analyzing) || (isBatch && (!batchImages.length || batchImages.some(i => i.status !== 'ready')))}
           className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white py-4 rounded-2xl font-bold shadow-xl shadow-blue-200 transition-all active:scale-[0.98] disabled:opacity-60 flex items-center justify-center gap-3 text-base uppercase tracking-wider"
         >
           {saving && <Loader2 className="animate-spin" size={20} />}
@@ -2845,6 +2897,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
 //  CREATE ORDER TAB
 // ═══════════════════════════════════════════════════
 function CreateOrderTab({ vendor, products, onDone, copy, lang }: { vendor: any; products: any[]; onDone: () => void; copy: AppCopy; lang: Lang }) {
+  const { post: apiPost } = useWholesaleApi()
   const [search, setSearch] = useState('')
   const [lineItems, setLineItems] = useState<{ variant_id: number; quantity: number; title: string; sku: string; price: string; image: string | null; variantTitle: string; available: number }[]>([])
   const [customerName, setCustomerName] = useState('')
@@ -3296,8 +3349,10 @@ function CreateOrderTab({ vendor, products, onDone, copy, lang }: { vendor: any;
 // ═══════════════════════════════════════════════════
 // ─── Orders Tab ──────────────────────────────────────────
 function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: { vendor: any; products: any[]; onDone: () => void; copy: AppCopy; lang: Lang }) {
+  const { provider, get: apiGet, post: apiPost } = useWholesaleApi()
+  const sendo = provider === 'sendo'
   const [search, setSearch] = useState('')
-  const [lineItems, setLineItems] = useState<{ variant_id: number; quantity: number; title: string; sku: string; price: string; image: string | null; variantTitle: string; available: number }[]>([])
+  const [lineItems, setLineItems] = useState<{ variant_id: number; product_id?: number; quantity: number; title: string; sku: string; price: string; image: string | null; variantTitle: string; available: number }[]>([])
   const [customerName, setCustomerName] = useState('')
   const [customerPhone, setCustomerPhone] = useState('')
   const [address, setAddress] = useState<WholesaleAddressForm>(createDefaultWholesaleAddress)
@@ -3312,6 +3367,7 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
   const [invoicePreviewSize, setInvoicePreviewSize] = useState({ width: 960, height: 960 })
   const [invoiceFitScale, setInvoiceFitScale] = useState(1)
   const [invoicePreviewLoading, setInvoicePreviewLoading] = useState(false)
+  const activeSubmit = useRef(false)
   const searchRef = useRef<HTMLDivElement>(null)
   const invoiceExportRef = useRef<HTMLDivElement>(null)
   const invoicePreviewViewportRef = useRef<HTMLDivElement>(null)
@@ -3321,9 +3377,11 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
   const allVariants = useMemo(() => {
     const arr: any[] = []
     products.forEach(p => {
+      if (sendo && p.status !== 'active') return
       ;(p.variants || []).forEach((v: any) => {
         arr.push({
           variant_id: v.id,
+          product_id: sendo ? p.id : undefined,
           title: getLocalizedProductTitle(p, lang, p.title),
           variant_title: getLocalizedVariantTitle(v, lang),
           sku: v.sku || '',
@@ -3334,7 +3392,7 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
       })
     })
     return arr
-  }, [products, lang])
+  }, [products, lang, sendo])
 
   const filtered = useMemo(() => {
     if (!search) return allVariants.slice(0, 20)
@@ -3366,7 +3424,7 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
       }
       setLineItems(lineItems.map(li => li.variant_id === v.variant_id ? { ...li, quantity: Math.min(li.available, li.quantity + 1) } : li))
     } else {
-      setLineItems([...lineItems, { variant_id: v.variant_id, quantity: 1, title: v.title, sku: v.sku, price: v.price, image: v.image, variantTitle: v.variant_title, available: v.inventory }])
+      setLineItems([...lineItems, { variant_id: v.variant_id, product_id: v.product_id, quantity: 1, title: v.title, sku: v.sku, price: v.price, image: v.image, variantTitle: v.variant_title, available: v.inventory }])
     }
     setOrderMessage(null)
     setSearch('')
@@ -3393,6 +3451,7 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
   const orderTotal = useMemo(() => lineItems.reduce((sum, li) => sum + toNumber(li.price) * li.quantity, 0).toFixed(2), [lineItems])
 
   async function handleSubmit() {
+    if (activeSubmit.current) return
     if (!customerName.trim() || !customerPhone.trim()) { alert(copy.customerNamePhoneRequired); return }
     if (lineItems.length === 0) { alert(copy.addAtLeastOneProduct); return }
     const overStock = lineItems.find(li => li.quantity > li.available)
@@ -3400,6 +3459,7 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
       setOrderMessage({ type: 'error', text: lang === 'ar' ? `المتاح من ${overStock.title}: ${overStock.available}` : `${overStock.title}: only ${overStock.available} available.` })
       return
     }
+    activeSubmit.current = true
     setSaving(true)
     setOrderMessage(null)
     try {
@@ -3411,9 +3471,15 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
         customer_province: address.province,
         customer_zip: address.zip,
         customer_country: address.country,
-        line_items: lineItems.map(li => ({ variant_id: li.variant_id, quantity: li.quantity })),
+        line_items: lineItems.map(li => ({
+          variant_id: li.variant_id, quantity: li.quantity, ...(sendo ? { product_id: li.product_id } : {}),
+        })),
+        ...(sendo && matchedCustomer?.customer_id ? { customer_id: matchedCustomer.customer_id } : {}),
       }
-      const res = await apiPost(`/api/wholesale/vendors/${vendor.id}/orders`, body)
+      const key = 'sendo_order_retry:' + vendor.id
+      const fingerprint = sendo ? await checkoutFingerprint(body) : ''
+      const requestId = sendo ? pendingOrderId(key, fingerprint) : undefined
+      const res = await apiPost(`/api/wholesale/vendors/${vendor.id}/orders`, { ...body, ...(requestId ? { request_id: requestId } : {}) })
       if (res?.error) {
         const detail = Array.isArray(res?.details) && res.details[0] ? res.details[0] : null
         const msg = res.error === 'insufficient_inventory' && detail
@@ -3423,10 +3489,12 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
         setSaving(false)
         return
       }
+      if (sendo) clearPendingOrder(key)
       setSuccess(res?.data)
     } catch (e: any) {
       alert(`${copy.failedPrefix}: ${e.message}`)
     } finally {
+      activeSubmit.current = false
       setSaving(false)
     }
   }
@@ -4003,6 +4071,8 @@ function CreateOrderTabSimpleInvoice({ vendor, products, onDone, copy, lang }: {
 }
 
 function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder, onAddProduct }: { vendor: any; products: any[]; initialOrders: any[]; copy: AppCopy; lang: Lang; onCreateOrder?: () => void; onAddProduct?: () => void }) {
+  const { provider, get: apiGet, post: apiPost, patch: apiPatch } = useWholesaleApi()
+  const sendo = provider === 'sendo'
   const [orders, setOrders] = useState<any[]>(initialOrders || [])
   const [loading, setLoading] = useState(!(initialOrders || []).length)
   const [search, setSearch] = useState('')
@@ -4135,6 +4205,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
         payment_status: payStatus,
         amount_paid: parseFloat(payAmount) || 0,
         payment_note: payNote,
+        ...(sendo ? { revision: paymentModal.revision } : {}),
       })
       if (response?.error || !response?.data) {
         setOrdersMessage({ type: 'error', text: response?.error || copy.unexpectedResponse })
@@ -4154,7 +4225,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
     setCancelingOrderId(String(order.id))
     setOrdersMessage(null)
     try {
-      const res = await apiPost(`/api/wholesale/vendors/${vendor.id}/orders/${order.id}/cancel`, { reason: 'customer' })
+      const res = await apiPost(`/api/wholesale/vendors/${vendor.id}/orders/${order.id}/cancel`, { reason: 'customer', ...(sendo ? { revision: order.revision } : {}) })
       if (res?.error) {
         setOrdersMessage({ type: 'error', text: `${cancelLabels.failed}: ${res.error}` })
         return
@@ -4176,6 +4247,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
     try {
       const res = await apiPatch(`/api/wholesale/vendors/${vendor.id}/orders/${order.id}/status`, {
         order_status: nextStatus,
+        ...(sendo ? { revision: order.revision } : {}),
       })
       if (res?.error) {
         setOrdersMessage({ type: 'error', text: `${copy.orderStatusUpdateFailed}: ${res.error}` })
@@ -4184,6 +4256,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
       const data = res?.data || {}
       setOrders(prev => prev.map(o => o.id === order.id ? {
         ...o,
+        ...(sendo ? data : {}),
         order_status: data.order_status || nextStatus,
         order_status_updated_at: data.updated_at || new Date().toISOString(),
         fulfillment_warning: '',
@@ -4538,6 +4611,7 @@ function OrdersTab({ vendor, products, initialOrders, copy, lang, onCreateOrder,
 
 // ─── Customers Tab ───────────────────────────────────────
 function CustomersTab({ vendor, copy, lang }: { vendor: any; copy: AppCopy; lang: Lang }) {
+  const { get: apiGet } = useWholesaleApi()
   const [loading, setLoading] = useState(true)
   const [customers, setCustomers] = useState<any[]>([])
   const [totalUnpaid, setTotalUnpaid] = useState(0)

@@ -46,3 +46,18 @@ Regression coverage lives in `backend/tests/test_customer_*.py` and
 `frontend/components/customer/customer.test.cjs`. Browser acceptance uses an
 isolated local database. Production-image PostgreSQL acceptance uses a disposable
 schema and blocks external commerce calls; it does not create live test orders.
+
+### Sendo wholesale vendors
+
+Sendo vendor codes open the shared wholesale dashboard at
+`/wholesale/?store=sendo`. Products, stock, customer contacts, orders and
+recorded payouts are served by Sendo. The portal's listing tools prepare the
+title, description and catalog photo before writing the native product.
+In-chat catalog cards are scoped to the vendor who sends them.
+
+From Overview or Customers, a signed-in vendor can issue a QR invitation.
+An invited customer can browse that vendor's active catalog, message the vendor,
+place an order and track it under Orders. The portal validates the customer's
+link, checks the current price in the order transaction and stores a distinct
+native contact for that customer account. A vendor renewing an invitation
+after a code change refreshes access for their existing linked customers.

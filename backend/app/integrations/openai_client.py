@@ -309,7 +309,7 @@ def _openai_image_result_to_data_url(result) -> str | None:
 
 
 @retry(stop=stop_after_attempt(2), wait=wait_exponential(multiplier=1, max=4), reraise=True)
-def gen_clean_wholesale_product_image_openai(image_url: str) -> str | None:
+def gen_clean_wholesale_product_image_openai(image_url: str, *, brand_easygros: bool = True) -> str | None:
     """Generate one clean storefront image that includes every visible variant."""
     source = (image_url or "").strip()
     if not source:
@@ -342,6 +342,17 @@ def gen_clean_wholesale_product_image_openai(image_url: str) -> str | None:
             "Output:\n"
             "A sharp, photorealistic, marketplace-ready product photo with crisp edges, no halos or fringing, natural lighting, realistic shadows, subtle repeated EasyGros watermarks only in the empty background areas, and a clean Shopify-ready square crop."
         )
+        if not brand_easygros:
+            watermark_start = prompt.index("Watermark:\n")
+            watermark_end = prompt.index("Do not:\n", watermark_start)
+            prompt = prompt[:watermark_start] + prompt[watermark_end:]
+            prompt = (
+                prompt.replace("Shopify product image", "ecommerce product image")
+                .replace("extra text other than the subtle repeated EasyGros watermark", "extra text")
+                .replace(" Do not place watermark text on top of any product or product shadow.", "")
+                .replace(", subtle repeated EasyGros watermarks only in the empty background areas", "")
+                .replace("Shopify-ready", "storefront-ready")
+            )
         with open(fh.name, "rb") as image_file:
             result = client.images.edit(
                 model=DEFAULT_IMAGE_MODEL,

@@ -22,6 +22,7 @@ import base64
 import json
 import logging
 import mimetypes
+import re
 from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
@@ -32,6 +33,7 @@ from pydantic import BaseModel
 from sqlalchemy import Column, DateTime, Index, String, Text, desc, or_
 
 from app import db
+from app.sendo_wholesale_chat import CHAT_ID_PREFIX, catalog as sendo_catalog, read_chat_identity, register_chat_profile
 
 log = logging.getLogger("app.chat")
 
@@ -108,6 +110,10 @@ def _norm_id(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+def _private_account(account_id: str) -> bool:
+    return account_id.startswith(("customer:", CHAT_ID_PREFIX))
+
+
 def _peer_allowed(actor: str, peer: str) -> bool:
     actor, peer = _norm_id(actor), _norm_id(peer)
     if not actor or not peer:
@@ -118,11 +124,11 @@ def _peer_allowed(actor: str, peer: str) -> bool:
         from app.customer_accounts import chat_peer_allowed
         return bool(chat_peer_allowed(actor, peer))
     except ImportError:
-        return not actor.startswith("customer:") and not peer.startswith("customer:")
+        return not _private_account(actor) and not _private_account(peer)
     except Exception:
         # New customer data stays closed if its relationship store is unavailable.
         log.exception("chat relationship lookup failed")
-        return not actor.startswith("customer:") and not peer.startswith("customer:")
+        return not _private_account(actor) and not _private_account(peer)
 
 
 def _actor(request: Request | None, fallback: str = "") -> str:
@@ -236,6 +242,19 @@ def get_account(account_id: str) -> Optional[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+async def _ensure_native_socket(websocket: WebSocket) -> bool:
+    identity = (websocket.scope.get("state") or {}).get("sendo_chat")
+    if identity is None:
+        return True
+    try:
+        if (await read_chat_identity(dict(websocket.headers))).chat_id == identity.chat_id:
+            return True
+    except HTTPException:
+        pass
+    await websocket.close(code=4401)
+    return False
+
+
 class ConnectionManager:
     def __init__(self) -> None:
         self.connections: Dict[str, Set[WebSocket]] = defaultdict(set)
@@ -280,6 +299,9 @@ class ConnectionManager:
         delivered = False
         for ws in conns:
             try:
+                if event in {"message", "read", "typing"} and not await _ensure_native_socket(ws):
+                    self.disconnect(ws, aid)
+                    continue
                 await ws.send_json(payload)
                 delivered = True
             except Exception:
@@ -611,7 +633,7 @@ def _may_attach_media(actor: str, media_url: str | None) -> bool:
     owner = _norm_id(metadata.get("owner"))
     if actor == owner:
         return True
-    if not actor.startswith("customer:") and not owner.startswith("customer:"):
+    if not _private_account(actor) and not _private_account(owner):
         return True  # Existing merchant attachment behavior.
     with db.SessionLocal() as session:
         rows = session.query(ChatMessage).filter(ChatMessage.media_url == media_url).all()
@@ -656,6 +678,9 @@ class ReadReq(BaseModel):
 async def chat_register(req: RegisterReq, request: Request = None):
     try:
         actor = _actor(request, req.id)
+        native = (request.scope.get("state") or {}).get("sendo_chat") if request else None
+        if native is not None:
+            return {"data": register_chat_profile(native)}
         kind = "customer" if actor.startswith("customer:") else "seller" if actor.startswith("seller:") else req.kind
         acc = upsert_account(
             req.id, handle=req.handle or req.id, name=req.name, avatar=req.avatar, kind=kind, touch=True
@@ -734,9 +759,12 @@ async def chat_conversations(me: str, limit: int = 100, request: Request = None)
             .all()
         )
         convos: Dict[str, Dict[str, Any]] = {}
+        allowed_peers: Dict[str, bool] = {}
         for m in rows:
             peer_id = m.recipient_id if m.sender_id == me_id else m.sender_id
-            if not _peer_allowed(me_id, peer_id):
+            if peer_id not in allowed_peers:
+                allowed_peers[peer_id] = _peer_allowed(me_id, peer_id)
+            if not allowed_peers[peer_id]:
                 continue
             entry = convos.get(peer_id)
             if entry is None:
@@ -841,7 +869,8 @@ async def chat_upload(request: Request, file: UploadFile = File(...), kind: str 
         if not data:
             return {"error": "empty file"}
         safe_name = (file.filename or "media").replace("/", "_").replace("\\", "_")
-        filename = f"chat_{uuid4().hex}_{safe_name}"
+        path_name = re.sub(r"[^A-Za-z0-9_.-]", "_", safe_name)[:180]
+        filename = f"chat_{uuid4().hex}_{path_name}"
         content_type = file.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
         _persist_media_blob(filename, data, content_type, _actor(request))
         return {
@@ -858,6 +887,26 @@ async def chat_upload(request: Request, file: UploadFile = File(...), kind: str 
         return {"error": str(e)}
 
 
+def _native_catalog_identity(request: Request, vendor: str):
+    identity = (request.scope.get("state") or {}).get("sendo_chat")
+    if identity is None or _norm_id(vendor) != identity.chat_id:
+        raise HTTPException(403, "Catalog is not available")
+    return identity
+
+
+@router.get("/api/chat/sendo/catalog")
+async def chat_sendo_catalog(request: Request, vendor: str):
+    return {"data": await sendo_catalog(_native_catalog_identity(request, vendor))}
+
+
+@router.get("/api/chat/sendo/catalog/product")
+async def chat_sendo_catalog_product(request: Request, vendor: str, id: str):
+    product = await sendo_catalog(_native_catalog_identity(request, vendor), id)
+    if product is None:
+        raise HTTPException(404, "Product is not available")
+    return {"data": product}
+
+
 @router.api_route("/chat-media/{filename:path}", methods=["GET", "HEAD"])
 async def chat_media_file(filename: str, request: Request):
     safe_name = (filename or "").replace("\\", "/").split("/")[-1]
@@ -867,20 +916,23 @@ async def chat_media_file(filename: str, request: Request):
     if not blob:
         return Response(status_code=404)
     state = request.scope.get("state") or {}
+    actors = state.get("chat_actors") or [_actor(request)]
+    metadata = db.get_app_setting(None, _media_blob_key(safe_name)) or {}
+    owner = _norm_id(metadata.get("owner"))
     if not state.get("chat_operator"):
-        actors = state.get("chat_actors") or [_actor(request)]
-        metadata = db.get_app_setting(None, _media_blob_key(safe_name)) or {}
-        owner = _norm_id(metadata.get("owner"))
         allowed = any(actor and actor == owner for actor in actors)
         if not allowed:
             with db.SessionLocal() as session:
                 rows = session.query(ChatMessage).filter(ChatMessage.media_url == "/chat-media/" + safe_name).all()
             allowed = any(actor in {m.sender_id, m.recipient_id} and _peer_allowed(actor, m.recipient_id if actor == m.sender_id else m.sender_id) for actor in actors for m in rows)
-        if not allowed and (owner.startswith("customer:") or any(str(a).startswith("customer:") for a in actors)):
+        if not allowed and (_private_account(owner) or any(_private_account(a) for a in actors)):
             return Response(status_code=403)
     data, content_type = blob
     body = b"" if request.method == "HEAD" else data
-    return Response(content=body, media_type=content_type, headers={"Cache-Control": "private, no-store"})
+    headers = {"Cache-Control": "private, no-store"}
+    if owner.startswith(CHAT_ID_PREFIX) or any(actor.startswith(CHAT_ID_PREFIX) for actor in actors):
+        headers.update({"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"})
+    return Response(content=body, media_type=content_type, headers=headers)
 
 
 @router.websocket("/api/chat/ws/{account_id}")
@@ -914,6 +966,8 @@ async def chat_ws(websocket: WebSocket, account_id: str):
 
             mtype = data.get("type")
             payload = data.get("data") or {}
+            if not await _ensure_native_socket(websocket):
+                break
             if aid.startswith(("customer:", "seller:")) and not (websocket.scope.get("state") or {}).get("chat_operator"):
                 from app.auth_gate import resolve_principals
                 principals = resolve_principals(dict(websocket.headers))

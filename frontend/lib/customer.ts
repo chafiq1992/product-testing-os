@@ -3,8 +3,8 @@ const PREFIX = '/api/customers'
 
 export type Customer = { id: string; phone: string; name?: string; chat_id: string }
 export type CustomerMerchant = {
-  ref: string; id: string; name: string; kind: 'vendor' | 'seller'; chat_id: string
-  account_type?: string; avatar?: string; requires_delivery?: boolean
+  ref: string; id: string; name: string; kind: 'vendor' | 'seller' | 'sendo'; chat_id: string
+  account_type?: string; avatar?: string; requires_delivery?: boolean; chat_only?: boolean
 }
 export type CustomerVariant = {
   id: string | number; title: string; price: string | number; available: number
@@ -166,6 +166,7 @@ export function customerError(error: unknown, lang: 'en' | 'ar'): string {
   if (/phone.*exists|already_registered|customer_exists/.test(code)) return ar ? 'هذا الرقم مسجل بالفعل. اختر تسجيل الدخول.' : 'This phone is already registered. Choose Sign in.'
   if (/price_changed/.test(code)) return ar ? 'تغيرت الأسعار وتم تحديث سلتك. راجع المجموع ثم أكد طلبك مجدداً.' : 'Prices changed and your basket has been refreshed. Review the total, then place your order again.'
   if (/stock|inventory/.test(code)) return ar ? 'تغير المخزون. راجع الكميات ثم حاول مجدداً.' : 'Stock has changed. Review your quantities and try again.'
+  if (code === 'shopper_access_needs_refresh') return ar ? 'اطلب من التاجر تحديث دعوة العملاء، ثم حاول مجدداً.' : 'Ask the merchant to refresh their customer invitation, then try again.'
   if (/invite|invitation/.test(code)) return ar ? 'رابط المتجر غير متاح. اطلب رابطاً جديداً من التاجر.' : 'This shop invitation is unavailable. Ask the merchant for a new link.'
   if (/checkout_unavailable|merchant_not_ready|unsupported_merchant/.test(code)) return ar ? 'الطلب غير متاح لهذا المتجر حالياً. يمكنك التواصل معه عبر الدردشة.' : 'Ordering is unavailable for this shop. You can contact the merchant in chat.'
   if (error instanceof CustomerApiError && error.status === 0) return ar ? 'انقطع الاتصال. تحقق من الإنترنت ثم حاول مجدداً.' : 'Connection interrupted. Check your internet and try again.'

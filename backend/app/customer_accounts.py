@@ -20,8 +20,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, String, Text, UniqueConstraint, select
 from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
 from app import db
+from app.sendo_wholesale_chat import CHAT_ID_PREFIX, read_chat_identity, register_chat_profile
 
 router = APIRouter(prefix="/api/customers", tags=["customer portal"])
 CUSTOMER_COOKIE = "ptos_customer"
@@ -199,15 +201,18 @@ def _merchant(identity):
 
 
 def _public_merchant(merchant):
-    return {"ref": merchant["ref"], "id": merchant["ref"], "merchant_ref": merchant["ref"],
+    data = {"ref": merchant["ref"], "id": merchant["ref"], "merchant_ref": merchant["ref"],
             "name": str(merchant.get("name") or "Merchant"), "kind": merchant["kind"],
             "account_type": merchant.get("account_type") or merchant["kind"],
             "chat_id": merchant.get("chat_id") or "", "avatar": merchant.get("avatar") or "",
             "requires_delivery": bool(merchant.get("requires_delivery"))}
+    if merchant.get("chat_only"):
+        data["chat_only"] = True
+    return data
 
 
 def ensure_merchant_ref(kind, account_id, locator=None):
-    if kind not in {"vendor", "seller"}:
+    if kind not in {"vendor", "seller", "sendo"}:
         fail("invalid_merchant", 422)
     resolved = _adapter().resolve_merchant(kind, str(account_id), locator)
     if not resolved:
@@ -457,6 +462,8 @@ def public_catalog(raw, merchant):
 def catalog(merchant_ref: str, customer=Depends(require_customer)):
     with db.SessionLocal() as session:
         _, merchant = _linked(customer["sub"], merchant_ref, session)
+    if merchant.get("chat_only"):
+        fail("merchant_catalog_unavailable", 404)
     return {"data": public_catalog(_adapter().catalog(merchant), merchant)}
 
 
@@ -535,6 +542,13 @@ def _order_replay(row, fingerprint):
     fail("order_needs_review", 409, message="This order was already submitted. Check your order history before submitting again.")
 
 
+def _resume_native_order(row, fingerprint, merchant):
+    # Sendo retries the same native checkout immutably. Other upstream
+    # pipelines still require review after an uncertain write.
+    return (merchant["kind"] == "sendo" and row.fingerprint == fingerprint
+            and row.status in {"processing", "needs_review"})
+
+
 def _portal_order_row(customer, body, fingerprint):
     return CustomerOrder(id=str(uuid4()), customer_id=customer["sub"], merchant_ref=str(body.merchant_ref),
         request_id=str(body.request_id), fingerprint=fingerprint, status="processing", created_at=datetime.utcnow())
@@ -546,8 +560,12 @@ def create_order(body: PortalOrderInput, customer=Depends(require_customer)):
     with db.SessionLocal() as session:
         _, merchant = _linked(customer["sub"], body.merchant_ref, session)
         previous = session.scalar(select(CustomerOrder).where(CustomerOrder.customer_id == customer["sub"], CustomerOrder.request_id == str(body.request_id)))
-        if previous:
+        if previous and not _resume_native_order(previous, fingerprint, merchant):
             return _order_replay(previous, fingerprint)
+        if merchant.get("chat_only"):
+            if previous:
+                fail("shopper_access_needs_refresh", 503, message="Ask the merchant to refresh their customer invitation, then retry.")
+            fail("merchant_checkout_unavailable", 404)
     payload = body.model_dump(mode="json")
     # A customer can choose a recipient name; their phone always comes from
     # their own account. Customers cannot mark an uncollected sale as paid.
@@ -593,15 +611,20 @@ def create_order(body: PortalOrderInput, customer=Depends(require_customer)):
                     return _order_replay(existing, fingerprint)
             raise
         return {"data": json.loads(portal.receipt)}
-    portal = _portal_order_row(customer, body, fingerprint)
-    with db.SessionLocal() as session:
-        session.add(portal)
-        try:
-            session.commit()  # Durable before any external merchant mutation.
-        except IntegrityError:
-            session.rollback()
-            existing = session.scalar(select(CustomerOrder).where(CustomerOrder.customer_id == customer["sub"], CustomerOrder.request_id == str(body.request_id)))
-            return _order_replay(existing, fingerprint)
+    portal = previous or _portal_order_row(customer, body, fingerprint)
+    if previous is None:
+        with db.SessionLocal() as session:
+            session.add(portal)
+            try:
+                session.commit()  # Durable before any external merchant mutation.
+            except IntegrityError:
+                session.rollback()
+                existing = session.scalar(select(CustomerOrder).where(CustomerOrder.customer_id == customer["sub"], CustomerOrder.request_id == str(body.request_id)))
+                if existing is None:
+                    raise
+                if not _resume_native_order(existing, fingerprint, merchant):
+                    return _order_replay(existing, fingerprint)
+                portal = existing
     try:
         result = _adapter().place_order(merchant, payload, customer)
         raw = result.get("data", result) if isinstance(result, dict) else {}
@@ -610,18 +633,23 @@ def create_order(body: PortalOrderInput, customer=Depends(require_customer)):
         portal.status, portal.external_id = "completed", str(raw["id"])
         receipt = _public_order(result, portal, merchant)
         with db.SessionLocal() as session:
-            stored = session.get(CustomerOrder, portal.id)
+            stored = session.scalar(select(CustomerOrder).where(CustomerOrder.id == portal.id).with_for_update())
+            if stored.status == "completed":
+                return _order_replay(stored, fingerprint)
             stored.status, stored.external_id, stored.receipt = "completed", portal.external_id, json.dumps(receipt, default=str)
             session.commit()
         return {"data": receipt}
     except Exception as error:
         definite = isinstance(error, HTTPException) and error.status_code in (400, 401, 403, 404, 422)
         with db.SessionLocal() as session:
-            stored = session.get(CustomerOrder, portal.id)
+            stored = session.scalar(select(CustomerOrder).where(CustomerOrder.id == portal.id).with_for_update())
+            if stored.status == "completed":
+                return _order_replay(stored, fingerprint)
             stored.status = "failed" if definite else "needs_review"
             stored.error = json.dumps({"status": error.status_code, "detail": error.detail}) if definite else json.dumps({"error": "order_needs_review"})
             session.commit()
-        if definite:
+        if definite or (isinstance(error, HTTPException) and isinstance(error.detail, dict)
+                        and error.detail.get("error") == "shopper_access_needs_refresh"):
             raise
         fail("order_needs_review", 409, message="The merchant could not confirm this order yet. Do not submit a second order.")
 
@@ -642,7 +670,8 @@ def orders(customer=Depends(require_customer)):
                         from app.grocery import get_order
                         receipt = _public_order(get_order(merchant.get("vendor_id") or merchant.get("locator"), row.external_id), row, merchant)
                     elif hasattr(_adapter(), "refresh_order"):
-                        refreshed = _adapter().refresh_order(merchant, row.external_id)
+                        kwargs = {"customer_id": customer["sub"]} if merchant["kind"] == "sendo" else {}
+                        refreshed = _adapter().refresh_order(merchant, row.external_id, **kwargs)
                         if refreshed:
                             if "financial_status" in refreshed and "payment_status" not in refreshed:
                                 refreshed = {**refreshed, "payment_status": refreshed["financial_status"]}
@@ -700,6 +729,24 @@ def _acting_merchant(request, selection):
 def merchant_invite(request: Request, body: MerchantSelection = None):
     body = body or MerchantSelection()
     return {"data": make_invite(*_acting_merchant(request, body), rotate=body.rotate)}
+
+
+@router.post("/merchant/sendo/invites")
+async def sendo_merchant_invite(request: Request):
+    from app.sendo_wholesale_shopper import refresh_shopper_access
+
+    _origin(request)
+    identity = await read_chat_identity(dict(request.headers))
+    await run_in_threadpool(register_chat_profile, identity)
+    await refresh_shopper_access(identity)
+    return {"data": await run_in_threadpool(make_invite, "sendo", identity.account_id, identity.chat_id)}
+
+
+@router.post("/merchant/sendo/chat-session")
+async def sendo_merchant_chat_session(request: Request):
+    _origin(request)
+    identity = await read_chat_identity(dict(request.headers))
+    return {"data": await run_in_threadpool(register_chat_profile, identity)}
 
 
 @router.get("/merchant/invites")
@@ -814,7 +861,7 @@ def chat_peer_allowed(actor_id, peer_id):
         return peer in linked_chat_ids(actor.split(":", 1)[1])
     if peer.startswith("customer:"):
         return actor in linked_chat_ids(peer.split(":", 1)[1])
-    return True
+    return not actor.startswith(CHAT_ID_PREFIX) and not peer.startswith(CHAT_ID_PREFIX)
 
 
 def customer_catalog_allowed(customer_id, vendor_username):
@@ -846,7 +893,13 @@ def directory_for(actor_id, term=""):
                 except HTTPException:
                     continue
         else:
-            for identity in session.scalars(select(MerchantIdentity)).all():
+            merchants = select(MerchantIdentity)
+            if actor.startswith(CHAT_ID_PREFIX):
+                account_id = actor.removeprefix(CHAT_ID_PREFIX)
+                merchants = merchants.where(MerchantIdentity.kind == "sendo", MerchantIdentity.account_id == account_id)
+            else:
+                merchants = merchants.where(MerchantIdentity.kind != "sendo")
+            for identity in session.scalars(merchants):
                 try:
                     if _merchant(identity).get("chat_id") != actor:
                         continue
