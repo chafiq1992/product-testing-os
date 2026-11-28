@@ -16,13 +16,14 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.config import BASE_URL, UPLOADS_DIR
+from app.integrations.sendo_gemini_media import IMAGE_MODEL, LISTING_MODEL, analyze_listing, generate_catalog_image
 from app.sendo_wholesale import read_vendor_session, vendor_json
 from app.sendo_wholesale_workspace import SendoToken, catalog_product
 
 
 router = APIRouter(prefix="/api/wholesale/sendo/workspace", tags=["sendo-wholesale"])
 log = logging.getLogger(__name__)
-IMAGE_LIMIT = 5 * 1024 * 1024
+IMAGE_LIMIT = 12 * 1024 * 1024
 CENT = Decimal("0.01")
 
 
@@ -53,8 +54,8 @@ def owned_photo(identity: dict, image_url: str) -> Path:
 def normalize_photo(content: bytes) -> bytes:
     try:
         with Image.open(io.BytesIO(content), formats=["JPEG", "PNG", "WEBP"]) as image:
-            if image.width * image.height > 24_000_000:
-                raise ValueError("Image dimensions are too large")
+            if image.width * image.height > 50_000_000:
+                raise HTTPException(422, "The photo is too large in pixels. Choose a smaller version.")
             image = ImageOps.exif_transpose(image)
             image.thumbnail((2048, 2048))
             rgb = Image.new("RGB", image.size, "white")
@@ -91,7 +92,7 @@ async def upload_photo(token: SendoToken, image: UploadFile = File(...), upload_
     finally:
         await image.close()
     if len(content) > IMAGE_LIMIT:
-        raise HTTPException(413, "Choose a product photo up to 5 MB")
+        raise HTTPException(413, "Choose a product photo up to 12 MB")
     converted = await run_in_threadpool(normalize_photo, content)
     key = hashlib.sha256((str(upload_id or "") + ":").encode() + converted).hexdigest()[:32]
     url = await run_in_threadpool(store_photo, identity, converted, key)
@@ -103,73 +104,52 @@ class PhotoRequest(BaseModel):
     target_category: str = Field("general", max_length=25)
 
 
-async def analyze_photo(identity: dict, image: str, category: str, shared: dict | None = None):
+async def analyze_photo(identity: dict, image: str, category: str):
     from app import main
 
-    owned_photo(identity, image)
+    path = owned_photo(identity, image)
     if category not in main.WHOLESALE_STORE_TYPES:
         raise HTTPException(422, "Choose a product type")
-    result = await main.api_wholesale_analyze_image(main.WholesaleAnalyzeImageRequest(
-        image_url=image, target_category=category,
-    ))
-    ai = result.get("data")
-    if not isinstance(ai, dict) or not ai.get("title"):
-        raise HTTPException(502, "Could not analyze the product photo. Try again.")
-    ai = dict(ai)
-    details = shared or {}
-    context = main._wholesale_product_ai_payload(
-        vendor_name=identity["vendor_name"], store_type=category, title=ai.get("title"),
-        description=". ".join(ai.get("benefits") or []), colors=ai.get("colors"),
-        size_groups=details.get("size_groups"), explicit_variants=None, sale_price=details.get("sale_price"),
-        compare_at_price=details.get("compare_at_price"), segment=ai.get("segment"), season=ai.get("season"),
-        ai_data=ai,
-    )
-    title_prompt = main._wholesale_title_description_prompt_for(category)
-    title_prompt = title_prompt.replace("EasyGros", "the vendor's store").replace("Shopify", "the catalog")
     try:
-        copy = await run_in_threadpool(
-            main.gen_title_and_description, context,
-            {"name": f"{category} wholesale listing", "goal": "Write the catalog title and description for wholesale buyers."},
-            prompt_override=title_prompt, image_urls=[image],
-        ) or {}
-        if copy.get("title"):
-            ai["title"] = str(copy["title"])
-        if copy.get("description"):
-            ai["description"] = str(copy["description"])
-    except Exception:
-        log.warning("Wholesale listing copy unavailable, using the image analysis.")
-    return ai
+        listing = await run_in_threadpool(lambda: analyze_listing(path.read_bytes(), category))
+    except Exception as error:
+        log.warning("Gemini wholesale listing model %s failed (%s).", LISTING_MODEL, type(error).__name__)
+        raise HTTPException(502, "Could not generate product details. Try again or enter a title and description.") from error
+    values = listing.model_dump()
+    organization = main._wholesale_build_product_organization(
+        main.WholesaleProductCreate.model_validate(values), store_type=category,
+    )
+    return {**values, **{key: value for key, value in organization.items() if value}}
 
 
 @router.post("/analyze-image")
 async def analyze_image(payload: PhotoRequest, token: SendoToken):
     identity, _ = await read_vendor_session(token)
-    return {"data": await analyze_photo(identity, payload.image_url, payload.target_category)}
+    return {"data": await analyze_photo(identity, payload.image_url, payload.target_category), "model": LISTING_MODEL}
 
 
 async def generate_photo(identity: dict, source: str):
-    from app import main
-
     path = owned_photo(identity, source)
-    key = hashlib.sha256(("sendo-wholesale-photo-v1:" + path.name).encode()).hexdigest()[:32]
+    key = hashlib.sha256(f"sendo-catalog-v2:{IMAGE_MODEL}:{path.name}".encode()).hexdigest()[:32]
     output_name = f"{media_prefix(identity)}{key}.jpg"
     if (Path(UPLOADS_DIR) / output_name).is_file():
         return f"{media_origin()}/uploads/{output_name}"
+
+    def create_image():
+        content = generate_catalog_image(path.read_bytes())
+        return store_photo(identity, normalize_photo(content), key)
+
     try:
-        output = await run_in_threadpool(main.gen_clean_wholesale_product_image_openai, source, brand_easygros=False)
-        decoded = main._wholesale_decode_data_url_image(output or "", "generated")
-        if not decoded or len(decoded[1]) > 20 * 1024 * 1024:
-            raise ValueError("No usable generated image")
-        return await run_in_threadpool(store_photo, identity, normalize_photo(decoded[1]), key)
+        return await run_in_threadpool(create_image)
     except Exception as error:
-        log.warning("Sendo wholesale image generation failed (%s).", type(error).__name__)
-        raise HTTPException(502, "Could not generate a catalog image. Try again.") from error
+        log.warning("Gemini wholesale image model %s failed (%s).", IMAGE_MODEL, type(error).__name__)
+        raise HTTPException(502, "Could not generate a catalog image. Retry or upload a catalog image.") from error
 
 
 @router.post("/generate-image")
 async def generate_image(payload: PhotoRequest, token: SendoToken):
     identity, _ = await read_vendor_session(token)
-    return {"data": {"url": await generate_photo(identity, payload.image_url)}}
+    return {"data": {"url": await generate_photo(identity, payload.image_url), "model": IMAGE_MODEL}}
 
 
 def money(value, *, optional: bool = False):
@@ -274,11 +254,7 @@ async def create_product(details: dict, token: SendoToken):
         owned_photo(identity, catalog)
     draft = native_draft(details, request_id, [catalog or source])
     if not catalog:
-        try:
-            generated = await generate_photo(identity, source)
-            draft["images"] = [{"url": generated, "alt": draft["title"]}]
-        except HTTPException as error:
-            if error.status_code != 502:
-                raise
+        generated = await generate_photo(identity, source)
+        draft["images"] = [{"url": generated, "alt": draft["title"]}]
     product = await vendor_json("POST", "/products/catalog", token, payload=draft)
     return {"data": {"product": catalog_product(product)}}

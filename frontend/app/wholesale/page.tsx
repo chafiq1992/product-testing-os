@@ -2080,6 +2080,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
   const submittingRef = useRef(false)
   const analysisVersion = useRef(0)
   const uploadVersion = useRef(0)
+  const catalogUploadVersion = useRef(0)
   const [colorInput, setColorInput] = useState('')
   const [form, setForm] = useState({
     title: '',
@@ -2102,7 +2103,8 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
   const [catalogUploading, setCatalogUploading] = useState(false)
   const [generatingImage, setGeneratingImage] = useState(false)
   const imageGeneration = useRef(0)
-  const [uploadStatus, setUploadStatus] = useState<string | null>(null)
+  const [uploadStatus, setUploadStatus] = useState<{ text: string; error?: boolean } | null>(null)
+  const [catalogError, setCatalogError] = useState('')
   const [imageFile, setImageFile] = useState<File | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
   const [saveMessage, setSaveMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
@@ -2138,7 +2140,12 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeType, isBatch])
 
-  useEffect(() => () => { analysisVersion.current += 1; uploadVersion.current += 1 }, [])
+  useEffect(() => () => {
+    analysisVersion.current += 1
+    uploadVersion.current += 1
+    catalogUploadVersion.current += 1
+    imageGeneration.current += 1
+  }, [])
 
   function addColor() {
     const c = colorInput.trim()
@@ -2171,69 +2178,78 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
     const fd = new FormData()
     fd.append('image', file)
     const res = await request(`/api/wholesale/upload-image`, { method: 'POST', body: fd })
-    const data = await res.json()
-    return data?.data?.url ? String(data.data.url) : ''
+    const data = await res.json().catch(() => null)
+    if (res.ok && typeof data?.data?.url === 'string' && data.data.url) return data.data.url
+    if (sendo && res.status === 413) {
+      throw new Error(isArabic ? 'اختر صورة لا يتجاوز حجمها 12 ميغابايت.' : 'Choose a photo up to 12 MB.')
+    }
+    const detail = sendo && !isArabic && typeof data?.detail === 'string' ? data.detail : copy.uploadFailed
+    throw new Error(detail)
   }
 
-  // Handle image selection (camera or file)
-  async function handleImageCapture(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
+  async function uploadProductPhoto(file: File) {
     const version = ++uploadVersion.current
-    imageGeneration.current += 1
-    setGeneratingImage(false)
-    analysisVersion.current += 1
-    setImageUrl(null)
-    setForm(f => ({ ...f, title: '', description: '', segment: '', season: '', collection: '', productType: '', tags: [], colors: [] }))
-    setImageFile(file)
     const reader = new FileReader()
-    reader.onload = (ev) => { if (version === uploadVersion.current) setImagePreview(ev.target?.result as string) }
+    reader.onload = () => {
+      if (version === uploadVersion.current && typeof reader.result === 'string') setImagePreview(reader.result)
+    }
     reader.readAsDataURL(file)
     setUploading(true)
-    setUploadStatus(copy.uploadingImage)
+    setUploadStatus(null)
     try {
       const uploadedUrl = await uploadWholesaleImage(file)
       if (version !== uploadVersion.current) return
-      if (uploadedUrl) {
-        setImageUrl(uploadedUrl)
-        setUploadStatus(copy.imageUploaded)
-        void handleAnalyzeImage(uploadedUrl)
-      } else {
-        setUploadStatus(copy.uploadFailed)
-      }
-    } catch {
-      if (version === uploadVersion.current) setUploadStatus(copy.uploadError)
+      setImageUrl(uploadedUrl)
+      setUploadStatus({ text: copy.imageUploaded })
+      void handleAnalyzeImage(uploadedUrl)
+    } catch (error) {
+      if (version !== uploadVersion.current) return
+      setImagePreview(null)
+      setUploadStatus({ text: error instanceof Error ? error.message : copy.uploadError, error: true })
     } finally {
       if (version === uploadVersion.current) setUploading(false)
     }
   }
 
-  async function handleCatalogImageCapture(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
+  function handleImageCapture(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file || uploading || saving) return
     imageGeneration.current += 1
     setGeneratingImage(false)
-    const reader = new FileReader()
-    reader.onload = (ev) => setCatalogImagePreview(ev.target?.result as string)
-    reader.readAsDataURL(file)
+    analysisVersion.current += 1
+    setAnalyzing(false)
+    setImageUrl(null)
+    setImagePreview(null)
+    setForm(f => ({ ...f, title: '', description: '', segment: '', season: '', collection: '', productType: '', tags: [], colors: [] }))
+    setImageFile(file)
+    setSaveMessage(null)
+    removeCatalogImage()
+    void uploadProductPhoto(file)
+  }
+
+  async function handleCatalogImageCapture(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file || catalogUploading || saving) return
+    const version = ++catalogUploadVersion.current
+    imageGeneration.current += 1
+    setGeneratingImage(false)
+    setCatalogError('')
     setCatalogUploading(true)
-    setUploadStatus(copy.uploadingImage)
     try {
-      const uploadedUrl = await uploadWholesaleImage(file)
-      if (uploadedUrl) {
-        setCatalogImageUrl(uploadedUrl)
-        setUploadStatus(copy.catalogImageUploaded)
-      } else {
-        setUploadStatus(copy.uploadFailed)
-      }
-    } catch {
-      setUploadStatus(copy.uploadError)
+      const url = await uploadWholesaleImage(file)
+      if (version !== catalogUploadVersion.current) return
+      setCatalogImageUrl(url)
+      setCatalogImagePreview(url)
+    } catch (error) {
+      if (version === catalogUploadVersion.current) setCatalogError(error instanceof Error ? error.message : copy.uploadError)
     } finally {
-      setCatalogUploading(false)
+      if (version === catalogUploadVersion.current) setCatalogUploading(false)
     }
   }
 
-  // Send image to ChatGPT for analysis
+  // Generate listing details from the uploaded product photo.
   async function handleAnalyzeImage(sourceUrl?: string) {
     const url = sourceUrl || imageUrl
     if (!url) return
@@ -2276,17 +2292,17 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
     if (!imageUrl || generatingImage) return
     const version = ++imageGeneration.current
     setGeneratingImage(true)
-    setSaveMessage(null)
+    setCatalogError('')
     try {
       const result = await apiPost('/api/wholesale/generate-image', { image_url: imageUrl })
       if (imageGeneration.current !== version) return
       if (!result.data?.url) throw new Error('Image generation failed')
       setCatalogImageUrl(result.data.url)
       setCatalogImagePreview(result.data.url)
-    } catch {
-      if (imageGeneration.current === version) setSaveMessage({
-        type: 'error', text: isArabic ? 'تعذّر إنشاء الصورة. حاول مرة أخرى.' : 'The catalog image could not be generated. Try again.',
-      })
+    } catch (error) {
+      if (imageGeneration.current === version) setCatalogError(isArabic
+        ? 'تعذّر إنشاء الصورة. حاول مرة أخرى أو ارفع صورة للكتالوج.'
+        : error instanceof Error ? error.message : 'Could not generate a catalog image.')
     } finally {
       if (imageGeneration.current === version) setGeneratingImage(false)
     }
@@ -2303,14 +2319,19 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
     setImageFile(null)
     setImagePreview(null)
     setImageUrl(null)
-    setCatalogImagePreview(null)
-    setCatalogImageUrl(null)
+    removeCatalogImage()
     setUploadStatus(null)
+    setSaveMessage(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
     if (catalogFileInputRef.current) catalogFileInputRef.current.value = ''
   }
 
   function removeCatalogImage() {
+    catalogUploadVersion.current += 1
+    imageGeneration.current += 1
+    setCatalogUploading(false)
+    setGeneratingImage(false)
+    setCatalogError('')
     setCatalogImagePreview(null)
     setCatalogImageUrl(null)
     if (catalogFileInputRef.current) catalogFileInputRef.current.value = ''
@@ -2459,7 +2480,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept={sendo ? 'image/jpeg,image/png,image/webp' : 'image/*'}
                   capture="environment"
                   onChange={handleImageCapture}
                   className="hidden"
@@ -2470,7 +2491,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
                 {copy.upload}
                 <input
                   type="file"
-                  accept="image/*"
+                  accept={sendo ? 'image/jpeg,image/png,image/webp' : 'image/*'}
                   onChange={handleImageCapture}
                   className="hidden"
                 />
@@ -2484,6 +2505,8 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
               <img src={imagePreview} alt={copy.productPreview} className="w-full max-h-80 object-contain bg-white" />
               <button
                 onClick={removeImage}
+                type="button"
+                aria-label={isArabic ? 'إزالة صورة المنتج' : 'Remove product photo'}
                 className={`absolute top-3 bg-red-500 hover:bg-red-600 text-white p-2 rounded-full shadow-lg transition-all ${isArabic ? 'left-3' : 'right-3'}`}
               >
                 <X size={16} />
@@ -2505,7 +2528,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
                 {copy.retake}
                 <input
                   type="file"
-                  accept="image/*"
+                  accept={sendo ? 'image/jpeg,image/png,image/webp' : 'image/*'}
                   capture="environment"
                   onChange={handleImageCapture}
                   className="hidden"
@@ -2522,7 +2545,7 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
                   <input
                     ref={catalogFileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={sendo ? 'image/jpeg,image/png,image/webp' : 'image/*'}
                     capture="environment"
                     onChange={handleCatalogImageCapture}
                     className="hidden"
@@ -2530,12 +2553,18 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
                 </label>
               </div>
               {sendo && (
-                <button type="button" onClick={generateCatalogImage} disabled={!imageUrl || generatingImage || catalogUploading}
-                  className="inline-flex items-center gap-2 rounded-xl bg-blue-50 px-3 py-2 text-sm font-bold text-blue-700 disabled:opacity-50">
-                  {generatingImage ? <Loader2 className="animate-spin" size={16} /> : <ImageIcon size={16} />}
-                  {isArabic ? 'إنشاء صورة للكتالوج' : 'Generate catalog image'}
-                </button>
+                <div className="mt-2 space-y-2">
+                  <button type="button" onClick={generateCatalogImage} disabled={!imageUrl || generatingImage || catalogUploading || saving}
+                    className="inline-flex items-center gap-2 rounded-xl bg-blue-50 px-3 py-2 text-sm font-bold text-blue-700 disabled:opacity-50">
+                    {generatingImage ? <Loader2 className="animate-spin" size={16} /> : <ImageIcon size={16} />}
+                    {generatingImage ? (isArabic ? 'جارٍ إنشاء الصورة…' : 'Generating image…') : (isArabic ? 'إنشاء صورة للكتالوج' : 'Generate catalog image')}
+                  </button>
+                  {!catalogImagePreview && <p className="text-xs text-slate-600">
+                    {isArabic ? 'يتم إنشاء صورة الكتالوج تلقائيًا عند إنشاء المنتج.' : 'A catalog image is generated automatically when you create the product.'}
+                  </p>}
+                </div>
               )}
+              {catalogError && <p role="alert" className="mt-2 text-sm font-medium text-red-700">{catalogError}</p>}
               {catalogImagePreview && (
                 <div className="mt-3 flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-2">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -2557,9 +2586,17 @@ function AddNewTab({ vendor, onDone, copy, lang }: { vendor: any; onDone: () => 
           </div>
         )}
         {uploading && (
-          <div className="flex items-center gap-2 mt-3 text-blue-600">
+          <div role="status" className="flex items-center gap-2 mt-3 text-blue-600">
             <Loader2 className="animate-spin" size={16} />
             <span className="text-xs font-bold">{copy.uploadingImage}</span>
+          </div>
+        )}
+        {!!uploadStatus && (
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <span role={uploadStatus.error ? 'alert' : 'status'} className={uploadStatus.error ? 'text-sm font-semibold text-red-700' : 'text-sm font-semibold text-emerald-700'}>{uploadStatus.text}</span>
+            {uploadStatus.error && imageFile && <button type="button" onClick={() => void uploadProductPhoto(imageFile)} className="text-sm font-bold text-blue-700 underline">
+              {isArabic ? 'إعادة رفع الصورة' : 'Retry upload'}
+            </button>}
           </div>
         )}
       </section>}

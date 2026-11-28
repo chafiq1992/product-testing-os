@@ -150,7 +150,7 @@ async def run_claimed_batch(batch_id, lease, vendor, payload, items):
                 _checkpoint(batch_id, lease, items)
 
                 shared = payload["shared"]
-                ai = await analyze_photo(identity, item["image_url"], shared["store_type"], shared)
+                ai = await analyze_photo(identity, item["image_url"], shared["store_type"])
                 generated = await generate_photo(identity, item["image_url"])
                 details = {
                     **shared, "title": ai.get("title"), "description": ai.get("description") or ". ".join(ai.get("benefits") or []),

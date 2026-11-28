@@ -51,9 +51,11 @@ schema and blocks external commerce calls; it does not create live test orders.
 
 Sendo vendor codes open the shared wholesale dashboard at
 `/wholesale/?store=sendo`. Products, stock, customer contacts, orders and
-order payment records are served by Sendo. The portal's listing tools prepare the
-title, description and catalog photo before writing the native product.
-In-chat catalog cards are scoped to the vendor who sends them.
+order payment records are served by Sendo. The portal uses Gemini 3.8 Flash
+to prepare listing copy and Nano Banana 2.1 to create the catalog photo before
+writing a native product. A vendor can upload their own catalog image. The
+web and worker use the same validated, enabled Secret Manager version of
+`GEMINI_API_KEY`. Catalog cards shared in chat are scoped to the vendor.
 
 From Overview or Customers, a signed-in vendor can issue a QR invitation.
 An invited customer can browse that vendor's active catalog, message the vendor,
