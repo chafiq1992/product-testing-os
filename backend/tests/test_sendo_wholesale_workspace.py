@@ -212,3 +212,8 @@ def test_gemini_uses_its_own_credential_and_final_image(monkeypatch):
     assert calls[1]["config"].image_config.aspect_ratio == "1:1"
     assert gemini.analyze_listing(b"original", "general").title == "Pack"
     assert calls[3]["config"].response_schema is gemini.Listing
+
+    schema = gemini.Listing.model_json_schema()["properties"]
+    for field in ("segment", "season"):
+        choices = next(item["enum"] for item in schema[field]["anyOf"] if "enum" in item)
+        assert all(choices), "Gemini rejects empty enum options"

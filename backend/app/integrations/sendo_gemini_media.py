@@ -17,8 +17,8 @@ class Listing(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     description: str = Field(min_length=1, max_length=2500)
     product_type: str = Field(default="", max_length=80)
-    segment: Literal["Men", "Women", "Kids", ""] = ""
-    season: Literal["Winter", "Summer", "Spring", "Fall", "All Season", ""] = ""
+    segment: Literal["Men", "Women", "Kids"] | None = None
+    season: Literal["Winter", "Summer", "Spring", "Fall", "All Season"] | None = None
     collection: str = Field(default="", max_length=80)
     tags: list[str] = Field(default_factory=list, max_length=20)
     colors: list[str] = Field(default_factory=list, max_length=16)
