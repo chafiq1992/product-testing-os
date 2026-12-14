@@ -59,6 +59,21 @@ def test_last_attempt_cannot_spend_on_extra_image(pipeline, monkeypatch):
     mocks["upload"].assert_not_called()
 
 
+@pytest.mark.parametrize("phase", ["review", "upload"])
+def test_completed_image_survives_later_provider_failure(pipeline, monkeypatch, phase):
+    _, _, run, mocks = pipeline
+    reviewer = Mock(return_value=review("approve"))
+    failing = reviewer if phase == "review" else mocks["upload"]
+    failing.side_effect = RuntimeError("Provider temporarily unavailable")
+    monkeypatch.setattr(service, "review_candidate", reviewer)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        service.prepare_one(run["id"])
+    post = repo.get_post(repo.list_run_posts(run["id"])[0]["id"])
+    assert post["status"] == "needs_review"
+    assert post["assets"][0]["draft_data_url"] == "original-draft"
+    assert not post["assets"][0]["selected"]
+
+
 def test_failed_repair_keeps_rejection_and_error_history(pipeline, monkeypatch):
     store, product, run, mocks = pipeline
     mocks["repair_candidate"].side_effect = RuntimeError("Image provider unavailable")

@@ -2,15 +2,24 @@
 import { useEffect, useMemo, useRef, useState, Fragment, useCallback } from 'react'
 import Link from 'next/link'
 import ProductAdAnalysis from '@/components/ProductAdAnalysis'
+import ProductCostEditor from '@/components/ProductCostEditor'
+import { shopifyProductCostsRead, type ShopifyProductUnitCost } from '@/lib/api'
+import ProductDeliveryIssues from '@/components/ProductDeliveryIssues'
 import axios from 'axios'
-import { fetchCampaignCollectionOrders, type CollectionCampaignOrders, purchaseOrdersRecent, type PurchaseOrder, type PurchaseOrdersData, ownerAnalysisStart, ownerAnalysisStatus, ownerAnalysisLatest, ownerAnalysisCancel, ownerAnalysisResults, type OwnerAnalysisJob, type OwnerProductReport, productOwnersResolve, productOwnerSave, type ProductOwnerInfo } from '@/lib/api'
+import { CollectionAttribution, CollectionTrackingParameters } from './CollectionAttribution'
+import { AdsetAdsModal } from '@/components/AdCreativesMedia'
+import { fetchCampaignCollectionOrders, type CollectionOrderSummary, type CollectionCampaignOrders, purchaseOrdersRecent, type PurchaseOrder, type PurchaseOrdersData, ownerAnalysisStart, ownerAnalysisStatus, ownerAnalysisLatest, ownerAnalysisCancel, ownerAnalysisResults, type OwnerAnalysisJob, type OwnerProductReport, productOwnersResolve, productOwnerSave, type ProductOwnerInfo } from '@/lib/api'
 import { RefreshCw, ArrowUpDown, ArrowUp, ArrowDown, Calculator, Truck, ChevronDown, ChevronRight, Check, Search, X, Sparkles, BarChart3, Clock, ClipboardList, Zap, Home, Package, Megaphone, Store, CalendarDays, Layers, Brain } from 'lucide-react'
-import { fetchMetaCampaigns, type MetaCampaignRow, shopifyOrdersCountByTitle, shopifyOrdersCountPaidByTitle, shopifyOrdersDeliveryRateByTitle, shopifyProductsBrief, shopifyHydrateProducts, warmShopifyUtmOrders, shopifyProductVariantsInventory, shopifyOrdersCountByCollection, shopifyCollectionProducts, campaignMappingsList, campaignMappingUpsert, metaGetAdAccount, metaSetAdAccount, metaSetCampaignStatus, metaAdAccountTimezone, fetchCampaignAdsets, metaSetAdsetStatus, type MetaAdsetRow, fetchCampaignPerformance, shopifyOrdersCountTotal, metaListAdAccounts, fetchCampaignAdsetOrders, type AttributedOrder, campaignMetaList, campaignMetaGet, campaignMetaUpsert, campaignTimelineAdd, fetchAdsManagementBundle, campaignAnalyze, type CampaignAnalysisResult, campaignAnalysisChecksSave, campaignAnalysisChecksGet, generateActionTasks, getActionTasks, saveActionTasks, clearActionTasks, profitCostsList, profitCostsUpsert, type ActionTask, type ActionTasksResult, type CampaignMetaRecord } from '@/lib/api'
+import { fetchMetaCampaigns, type MetaCampaignRow, shopifyOrdersCountByTitle, shopifyOrdersCountPaidByTitle, shopifyOrdersDeliveryRateByTitle, shopifyProductsBrief, shopifyHydrateProducts, warmShopifyUtmOrders, shopifyProductVariantsInventory, campaignMappingsList, campaignMappingUpsert, campaignMappingDelete, metaGetAdAccount, metaSetAdAccount, metaSetCampaignStatus, metaAdAccountTimezone, fetchCampaignAdsets, fetchCampaignAdsetAds, metaSetAdsetStatus, type MetaAdsetRow, type MetaAdMediaItem, fetchCampaignPerformance, shopifyOrdersCountTotal, metaListAdAccounts, fetchCampaignAdsetOrders, type AttributedOrder, campaignMetaList, campaignMetaGet, campaignMetaUpsert, campaignTimelineAdd, fetchAdsManagementBundle, campaignAnalyze, type CampaignAnalysisResult, campaignAnalysisChecksSave, campaignAnalysisChecksGet, generateActionTasks, getActionTasks, saveActionTasks, clearActionTasks, profitCostsList, profitCostsUpsert, type ActionTask, type ActionTasksResult, type CampaignMetaRecord } from '@/lib/api'
 import { FALLBACK_SHOPIFY_STORES, useShopifyStores } from '@/lib/shopifyStores'
+import { embeddedWorkspace } from '@/lib/sendoEmbed'
 import TrueManagerLogo from '@/components/brand/TrueManagerLogo'
 import StickyCampaignTable from '@/components/StickyCampaignTable'
 import CampaignLifeDays from '@/components/CampaignLifeDays'
 import ProductInventoryPanel from '@/components/ProductInventoryPanel'
+import ProductTagsCell from '@/components/ProductTagsCell'
+import ZeroProductInventoryDialog from '@/components/ZeroProductInventoryDialog'
+import { type ProductControlTarget } from '@/lib/productControls'
 import AnchoredPopover from '@/components/AnchoredPopover'
 import PurchaseOrdersPanel, { PoStatusPill } from '@/components/PurchaseOrdersPanel'
 import OwnerAnalysisReport, { OwnerSignalIcon } from '@/components/OwnerAnalysisReport'
@@ -19,7 +28,14 @@ import { PLATFORM_META, type PlatformKey } from '@/components/brand/PlatformIcon
 const DEFAULT_STORE_OPTIONS = FALLBACK_SHOPIFY_STORES.map(store => ({ value: store.label, label: store.label }))
 type VariantInventoryData = { sizes: string[], colors: string[], matrix: Record<string, Record<string, number>>, total_available: number }
 type AdsetOrdersInfo = { count:number, orders: AttributedOrder[] }
+function withoutRow<T>(rows: Record<string, T>, key: string): Record<string, T>{
+  const next = { ...rows }
+  delete next[key]
+  return next
+}
 type DeliveryRateResult = { fulfilledOrders:number, paidOrDeliveredOrders:number, rate:number }
+type LiveProfitCost = { status: ShopifyProductUnitCost['status'] | 'loading' | 'unavailable', product_cost: number | null, store?: string, error?: string }
+const LIVE_COST_STORES = new Set(['irrakids', 'irranova'])
 
 function adsetUtmTrueCpp(spendInput: number, ordersInfo?: AdsetOrdersInfo): number | null{
   if(!ordersInfo) return null
@@ -448,7 +464,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   }
   const setAdAccount = (v: string) => { setSelectedAdAccounts(prev => { const next = prev.includes(v) ? prev : [v, ...prev]; try{ localStorage.setItem('ptos_ad_accounts_multi', JSON.stringify(next)); localStorage.setItem('ptos_ad_account', v) }catch{}; return next }) }
   const [adAccounts, setAdAccounts] = useState<Array<{id:string,name:string,account_status?:number}>>([])
-  const [productBriefs, setProductBriefs] = useState<Record<string, { image?: string|null, total_available: number, zero_variants: number, zero_sizes?: number, price?: number|null }>>({})
+  const [productBriefs, setProductBriefs] = useState<Record<string, { image?: string|null, total_available: number, zero_variants: number, zero_sizes?: number, price?: number|null, tags?: string[], store?: string }>>({})
+  const [zeroInventoryProduct, setZeroInventoryProduct] = useState<string | null>(null)
   const [productHydrating, setProductHydrating] = useState<Record<string, { brief?: boolean, orders?: boolean }>>({})
   const [visibleProductIds, setVisibleProductIds] = useState<Record<string, true>>({})
   const hydratedProductIdsRef = useRef<Set<string>>(new Set())
@@ -485,6 +502,9 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   const [manualDrafts, setManualDrafts] = useState<Record<string, { kind: 'product'|'collection', id: string }>>({})
   const [manualCounts, setManualCounts] = useState<Record<string, number>>({})
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [collectionSummaries, setCollectionSummaries] = useState<Record<string, CollectionOrderSummary | null>>({})
+  const [mappingSaving, setMappingSaving] = useState<Record<string, boolean>>({})
+  const [mappingErrors, setMappingErrors] = useState<Record<string, string>>({})
   const [collectionOrders, setCollectionOrders] = useState<Record<string, CollectionCampaignOrders>>({})
   const [childrenError, setChildrenError] = useState<Record<string, string>>({})
   const collectionRequestIds = useRef<Record<string, number>>({})
@@ -496,6 +516,20 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   const [adsetOrdersLoading, setAdsetOrdersLoading] = useState<Record<string, boolean>>({})
   const [adsetsError, setAdsetsError] = useState<Record<string, string>>({})
   const [adsetOrdersError, setAdsetOrdersError] = useState<Record<string, string>>({})
+  const [adsetAdsByCampaign, setAdsetAdsByCampaign] = useState<Record<string, Record<string, MetaAdMediaItem[]>>>({})
+  const [adsetAdsLoading, setAdsetAdsLoading] = useState<Record<string, boolean>>({})
+  const [adsetAdsError, setAdsetAdsError] = useState<Record<string, string>>({})
+  const [adsetAdsPopup, setAdsetAdsPopup] = useState<{
+    open: boolean,
+    campaignId: string,
+    adsetId: string,
+    adsetName?: string,
+    campaignName?: string,
+    store?: string,
+    adAccount?: string,
+    campaignRow?: MetaCampaignRow,
+    rowKey?: string,
+  }>({ open: false, campaignId: '', adsetId: '' })
   const detailRequests = useRef(new Map<string, Promise<void>>())
   const [detailCooldowns, setDetailCooldowns] = useState<Record<string, number>>({})
   const detailCooldownsRef = useRef<Record<string, number>>({})
@@ -516,9 +550,11 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   const [sortDir, setSortDir] = useState<'asc'|'desc'>('desc')
   const [perfOpen, setPerfOpen] = useState<boolean>(false)
   const [perfLoading, setPerfLoading] = useState<boolean>(false)
-  const [perfCampaign, setPerfCampaign] = useState<{ id:string, name:string }|null>(null)
+  const [perfCampaign, setPerfCampaign] = useState<{ id:string, name:string, collection?:boolean }|null>(null)
   const [perfMetrics, setPerfMetrics] = useState<Array<{ date:string, spend:number, purchases:number, cpp?:number|null, ctr?:number|null, add_to_cart:number }>>([])
   const [perfOrders, setPerfOrders] = useState<number[]>([])
+  const [perfError, setPerfError] = useState('')
+  const perfRequestId = useRef(0)
   const [storeOrdersTotal, setStoreOrdersTotal] = useState<number|null>(null)
   const [storeOrdersError, setStoreOrdersError] = useState<string>('')
   const [storeOrderCounts, setStoreOrderCounts] = useState<Record<string, { count: number, timezone?: string, start?: string, end?: string }>>({})
@@ -528,6 +564,22 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   const [profitCostSaved, setProfitCostSaved] = useState<Record<string, boolean>>({})
   const [profitCostErrors, setProfitCostErrors] = useState<Record<string, string>>({})
   const profitCostsLoadSeq = useRef(0)
+  const [profitShopifyCosts, setProfitShopifyCosts] = useState<Record<string, LiveProfitCost>>({})
+  const profitShopifyCostsRef = useRef<Record<string, LiveProfitCost>>({})
+  const profitCostStoresRef = useRef<Record<string, string>>({})
+  const profitFallbackCostsRef = useRef<Record<string, string>>({})
+  const profitKnownStoresRef = useRef<Record<string, string>>({})
+  profitKnownStoresRef.current = Object.fromEntries(Object.entries(productBriefs).map(([pid, brief]) => [pid, normalizeStoreValue(brief.store) || '']))
+  const profitCostValuesRef = useRef<Record<string, string>>({})
+  const profitCostEditsRef = useRef<Record<string, number>>({})
+  const profitCostRevisionsRef = useRef<Record<string, number>>({})
+  const profitCostDirtyRef = useRef<Record<string, boolean>>({})
+  const profitCostFocusRef = useRef<Record<string, boolean>>({})
+  const profitCostWritesRef = useRef<Record<string, boolean>>({})
+  const profitCostReadsRef = useRef<Record<string, number>>({})
+  const profitShopifyReadSeq = useRef(0)
+  const profitCostContextRef = useRef('')
+  profitCostContextRef.current = `${embedded}:${selectedStores.join(',')}:${store}`
   const [profitProductPrices, setProfitProductPrices] = useState<Record<string, string>>({})
   const [profitServiceCost, setProfitServiceCost] = useState<number>(70)
   const [profitPaidCounts, setProfitPaidCounts] = useState<Record<string, number>>({})
@@ -686,65 +738,45 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   }, [manualIds, manualCounts])
 
   const totalSpend = useMemo(()=> (visibleItems||[]).reduce((acc, it)=> acc + Number(it.spend||0), 0), [visibleItems])
-  const tableOrdersTotal = useMemo(()=>{
-    // Sum orders while respecting product-grouping (count each product once)
-    const pidToAnyRow: Record<string, MetaCampaignRow> = {}
-    const ungrouped: MetaCampaignRow[] = []
-    for(const r of (visibleItems||[])){
-      const pid = getProductIdForRow(r)
-      if(pid){
-        if(!pidToAnyRow[pid]) pidToAnyRow[pid] = r
+  function summarizeOrderRows(rows: MetaCampaignRow[]){
+    const seenProducts = new Set<string>()
+    let collectionRows = 0
+    let collectionSpend = 0
+    let collectionOrders: number | null = 0
+    let productSpend = 0
+    let productOrders = 0
+    for(const row of rows){
+      const key = rowKeyOf(row)
+      const spend = Number(row.spend || 0)
+      if(manualIds[key]?.kind === 'collection'){
+        collectionRows++
+        collectionSpend += spend
+        const count = collectionSummaries[key]?.source_count
+        collectionOrders = count == null || collectionOrders == null ? null : collectionOrders + count
       }else{
-        ungrouped.push(r)
+        productSpend += spend
+        const pid = getProductIdForRow(row)
+        if(pid && !seenProducts.has(pid)){
+          productOrders += getOrdersByProductId(pid) || 0
+          seenProducts.add(pid)
+        }
       }
     }
-    let sum = 0
-    for(const pid of Object.keys(pidToAnyRow)){
-      const v = getOrdersByProductId(pid)
-      if(typeof v==='number' && v>0) sum += v
+    return {
+      spend: productSpend + collectionSpend, collectionRows, collectionOrders, collectionCpp: collectionOrders ? collectionSpend / collectionOrders : null,
+      productRows: rows.length - collectionRows, productOrders, productCpp: productOrders ? productSpend / productOrders : null,
     }
-    for(const r of ungrouped){
-      const v = getOrders(r)
-      if(typeof v==='number' && v>0) sum += v
-    }
-    return sum
-  }, [visibleItems, shopifyCounts, manualCounts, manualIds])
-  const totalCPP = useMemo(()=> (tableOrdersTotal>0? (totalSpend / tableOrdersTotal) : null), [totalSpend, tableOrdersTotal])
+  }
+  const tableTotals = useMemo(()=> summarizeOrderRows(visibleItems), [visibleItems, shopifyCounts, manualCounts, manualIds, collectionSummaries])
   const storeCPP = useMemo(()=> ((storeOrdersTotal||0)>0? (totalSpend / Number(storeOrdersTotal||0)) : null), [totalSpend, storeOrdersTotal])
   const ownerStats = useMemo(()=> {
-    const stats: Record<CampaignOwner, { spend:number, orders:number, trueCpp:number|null, campaigns:number }> = {
-      chafiq: { spend: 0, orders: 0, trueCpp: null, campaigns: 0 },
-      nour: { spend: 0, orders: 0, trueCpp: null, campaigns: 0 },
-      adil: { spend: 0, orders: 0, trueCpp: null, campaigns: 0 },
+    const byOwner: Record<CampaignOwner, MetaCampaignRow[]> = { chafiq: [], nour: [], adil: [] }
+    for(const row of items){
+      const owner = ownerOfRow(row)
+      if(owner && campaignHasSpend(row)) byOwner[owner].push(row)
     }
-    const seenPids: Record<CampaignOwner, Set<string>> = {
-      chafiq: new Set(), nour: new Set(), adil: new Set(),
-    }
-    for(const r of (items||[])){
-      const owner = ownerOfRow(r)
-      if(!owner) continue
-      const rowSpend = Number(r.spend||0)
-      if(!Number.isFinite(rowSpend) || rowSpend <= 0) continue
-      const s = stats[owner]
-      s.campaigns += 1
-      s.spend += rowSpend
-      const pid = getProductIdForRow(r)
-      if(pid){
-        if(!seenPids[owner].has(pid)){
-          seenPids[owner].add(pid)
-          const v = getOrdersByProductId(pid)
-          if(typeof v === 'number' && v > 0) s.orders += v
-        }
-      }else{
-        const v = getOrders(r)
-        if(typeof v === 'number' && v > 0) s.orders += v
-      }
-    }
-    for(const owner of CAMPAIGN_OWNERS){
-      stats[owner].trueCpp = stats[owner].orders > 0 ? stats[owner].spend / stats[owner].orders : null
-    }
-    return stats
-  }, [items, campaignMeta, productOwners, shopifyCounts, manualCounts, manualIds])
+    return { chafiq: summarizeOrderRows(byOwner.chafiq), nour: summarizeOrderRows(byOwner.nour), adil: summarizeOrderRows(byOwner.adil) }
+  }, [items, campaignMeta, productOwners, shopifyCounts, manualCounts, manualIds, collectionSummaries])
 
   function fmtCurrency(v:number){ try{ return v.toLocaleString(undefined, { style:'currency', currency:'USD', maximumFractionDigits:2 }) }catch{ return `$${(v||0).toFixed(2)}` } }
   function fmtInt(v:number){ try{ return Math.round(v||0).toLocaleString() }catch{ return String(Math.round(v||0)) } }
@@ -943,35 +975,24 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
 
   async function loadPerformanceOrdersByDay(
     days: Array<{ date: string }>,
-    source: { productId?: string | null, collectionId?: string | null, rowStore?: string | null }
+    source: { productId?: string | null, collectionId?: string, campaignId?: string, rowStore?: string, metaStore?: string, adAccount?: string, reportingTimeZone?: string }
   ): Promise<number[]>{
-    const productId = String(source.productId||'').trim()
-    const collectionId = String(source.collectionId||'').trim()
-    if(!productId && !collectionId) return (days||[]).map(()=> 0)
+    if(source.collectionId && source.campaignId && days.length){
+      const dates = days.map(day => day.date).sort()
+      const summary = await fetchCampaignCollectionOrders(source.campaignId, source.collectionId, {
+        start: dates[0], end: dates[dates.length-1],
+      }, source.rowStore || store, true, source)
+      return days.map(day => summary.daily_counts[day.date] ?? 0)
+    }
+    const productId = String(source.productId || '').trim()
+    if(!productId) return days.map(()=> 0)
     const storesToUse = performanceOrderStores(source.rowStore)
-    return Promise.all((days||[]).map(async (dd) => {
-      const dayDate = String(dd?.date||'').trim()
-      if(!dayDate) return 0
-      try{
-        if(productId){
-          const results = await Promise.allSettled(storesToUse.map(st =>
-            shopifyOrdersCountByTitle({ names: [productId], start: dayDate, end: dayDate, store: st, include_closed: true, date_field: 'processed' })
-          ))
-          return results.reduce((sum, res) => {
-            if(res.status !== 'fulfilled') return sum
-            return sum + (Number(((res.value as any)?.data||{})[productId] ?? 0) || 0)
-          }, 0)
-        }
-        const results = await Promise.allSettled(storesToUse.map(st =>
-          shopifyOrdersCountByCollection({ collection_id: collectionId, start: dayDate, end: dayDate, store: st, include_closed: true, aggregate: 'sum_product_orders', date_field: 'processed' })
-        ))
-        return results.reduce((sum, res) => {
-          if(res.status !== 'fulfilled') return sum
-          return sum + (Number(((res.value as any)?.data||{})?.count ?? 0) || 0)
-        }, 0)
-      }catch{
-        return 0
-      }
+    return Promise.all(days.map(async ({ date }) => {
+      if(!date) return 0
+      const results = await Promise.allSettled(storesToUse.map(st =>
+        shopifyOrdersCountByTitle({ names: [productId], start: date, end: date, store: st, include_closed: true, date_field: 'processed' })
+      ))
+      return results.reduce((sum, res) => res.status === 'fulfilled' ? sum + Number(res.value.data?.[productId] || 0) : sum, 0)
     }))
   }
 
@@ -1079,8 +1100,37 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   async function calculateGroupProfit(pid: string, spendUsd: number){
     const productId = String(pid||'').trim()
     if(!productId) return
+    if(!canCalculateProfitCost(productId)){
+      setProfitCostErrors(prev => ({ ...prev, [productId]: 'Load a uniform Shopify cost or save a product cost before calculating.' }))
+      return
+    }
+    const costContext = profitCostContextRef.current
+    const editVersion = profitCostEditsRef.current[productId] || 0
     setProfitLoading(prev=> ({ ...prev, [productId]: true }))
     try{
+      if(usesLiveProfitCost(productId)){
+        const productStore = profitCostStoresRef.current[productId]
+        if(!productStore) throw new Error('Refresh to verify this product’s Shopify store.')
+        const readVersion = (profitCostReadsRef.current[productId] || 0) + 1
+        profitCostReadsRef.current[productId] = readVersion
+        let response: Awaited<ReturnType<typeof shopifyProductCostsRead>>
+        try{
+          response = await shopifyProductCostsRead({ store: productStore, product_ids: [productId] })
+        }catch(error){
+          if(costContext === profitCostContextRef.current && editVersion === (profitCostEditsRef.current[productId] || 0) && readVersion === profitCostReadsRef.current[productId]) applyLiveProfitCost(productId, {status:'unavailable',product_cost:null,store:productStore,error:error instanceof Error ? error.message : 'Shopify cost request failed'})
+          throw error
+        }
+        if(costContext !== profitCostContextRef.current || editVersion !== (profitCostEditsRef.current[productId] || 0) || readVersion !== profitCostReadsRef.current[productId] || profitCostDirtyRef.current[productId] || profitCostWritesRef.current[productId]) return
+        const info = response.data[productId]
+        if(!info || info.product_id !== productId || info.store !== productStore){
+          applyLiveProfitCost(productId,{status:'unavailable',product_cost:null,store:productStore,error:'Shopify product cost could not be verified.'})
+          throw new Error('Shopify product cost could not be verified.')
+        }
+        applyLiveProfitCost(productId,info)
+        if(info.status !== 'uniform' || info.product_cost == null) throw new Error('Shopify variants need one uniform cost before profit can be calculated.')
+      }
+      const costRevision = profitCostRevisionsRef.current[productId] || 0
+      const productCost = Number(profitCostValuesRef.current[productId] || 0)
       let brief = productBriefs[productId]
       const priceOverride = profitProductPrices[productId]
       const hasPriceOverride = typeof priceOverride === 'string' && priceOverride.trim() !== ''
@@ -1095,10 +1145,10 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
         briefPromise = loadProductBriefForProduct(productId).catch(()=> null)
       }
       const [paidOrders, nextBrief] = await Promise.all([paidOrdersPromise, briefPromise])
+      if(costContext !== profitCostContextRef.current || costRevision !== (profitCostRevisionsRef.current[productId] || 0) || !canCalculateProfitCost(productId)) return
       if(nextBrief) brief = nextBrief
       const productPrice = hasPriceOverride ? Number(priceOverride) : Number((brief as any)?.price || 0)
       const spendMad = Number(spendUsd||0) * 10
-      const productCost = Number(profitProductCosts[productId] || 0)
       const costPerOrder = productCost + Number(profitServiceCost||0)
       const costsMad = costPerOrder * paidOrders
       const profit = (productPrice * paidOrders) - spendMad - costsMad
@@ -1106,6 +1156,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
         ...prev,
         [productId]: { paidOrders, productPrice, productCost, spendUsd: Number(spendUsd||0), spendMad, costsMad, profit },
       }))
+    }catch(error){
+      if(costContext === profitCostContextRef.current) setProfitCostErrors(previous => ({ ...previous, [productId]: error instanceof Error ? error.message : 'Profit calculation failed' }))
     }finally{
       setProfitLoading(prev=> ({ ...prev, [productId]: false }))
     }
@@ -1132,7 +1184,9 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   }
 
   function updateProfitProductCost(productId: string, value: string){
-    setProfitProductCosts(prev=> ({ ...prev, [productId]: value }))
+    profitCostEditsRef.current[productId] = (profitCostEditsRef.current[productId] || 0) + 1
+    profitCostDirtyRef.current[productId] = true
+    applyProfitCostValue(productId, value)
     setProfitCostSaved(prev=> ({ ...prev, [productId]: false }))
     setProfitCostErrors(prev=> {
       if(!(productId in prev)) return prev
@@ -1146,14 +1200,21 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
 
   async function saveProfitProductCost(productId: string, value: string){
     const pid = String(productId || '').trim()
-    if(!pid) return
+    if(!pid || !profitCostDirtyRef.current[pid] || profitCostWritesRef.current[pid]) return
     const trimmed = String(value ?? '').trim()
-    const productCost = trimmed === '' ? 0 : Number(trimmed)
-    if(!Number.isFinite(productCost) || productCost < 0){
-      setProfitCostErrors(prev=> ({ ...prev, [pid]: 'Enter a valid cost' }))
+    const productCost = Number(trimmed)
+    if(!trimmed || !Number.isFinite(productCost) || productCost <= 0){
+      setProfitCostErrors(prev=> ({ ...prev, [pid]: 'Enter a cost greater than zero' }))
       return
     }
-    const productStore = normalizeStoreValue(storesForProduct(pid, false)[0]) || store
+    const productStore = usesLiveProfitCost(pid) ? profitCostStoresRef.current[pid] : normalizeStoreValue(storesForProduct(pid, false)[0]) || store
+    if(!productStore){
+      setProfitCostErrors(prev => ({ ...prev, [pid]: 'Refresh to verify this product’s Shopify store before saving.' }))
+      return
+    }
+    const editVersion = profitCostEditsRef.current[pid] || 0
+    const costContext = profitCostContextRef.current
+    profitCostWritesRef.current[pid] = true
     setProfitCostSaving(prev=> ({ ...prev, [pid]: true }))
     setProfitCostSaved(prev=> ({ ...prev, [pid]: false }))
     setProfitCostErrors(prev=> {
@@ -1166,24 +1227,67 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
       const response = await profitCostsUpsert({ product_id: pid, product_cost: productCost, store: productStore })
       if(response?.error) throw new Error(String(response.error))
       const savedCost = response?.data?.product_cost
-      setProfitProductCosts(prev=> ({ ...prev, [pid]: String(savedCost ?? productCost) }))
-      setProfitCostSaved(prev=> ({ ...prev, [pid]: true }))
+      if(costContext === profitCostContextRef.current && editVersion === (profitCostEditsRef.current[pid] || 0)){
+        profitCostDirtyRef.current[pid] = false
+        applyProfitCostValue(pid, String(savedCost ?? productCost))
+        if(usesLiveProfitCost(pid)) applyLiveProfitCost(pid, { status: 'uniform', product_cost: Number(savedCost ?? productCost), store: productStore })
+        setProfitCostSaved(prev=> ({ ...prev, [pid]: true }))
+      }
+      window.dispatchEvent(new CustomEvent('ptos-product-cost-updated', { detail: { store: productStore, product_id: pid } }))
     }catch(e:any){
       setProfitCostErrors(prev=> ({ ...prev, [pid]: String(e?.message || 'Save failed') }))
     }finally{
+      profitCostWritesRef.current[pid] = false
       setProfitCostSaving(prev=> ({ ...prev, [pid]: false }))
     }
+  }
+
+  function usesLiveProfitCost(pid: string): boolean{
+    if(embedded) return false
+    const knownStore = profitKnownStoresRef.current[pid]
+    if(knownStore && !LIVE_COST_STORES.has(knownStore)) return false
+    return uniqueStores([...selectedStores, store]).some(value => !!value && LIVE_COST_STORES.has(value))
+  }
+
+  function applyProfitCostValue(pid: string, value: string){
+    if(profitCostValuesRef.current[pid] !== value){
+      profitCostRevisionsRef.current[pid] = (profitCostRevisionsRef.current[pid] || 0) + 1
+      clearProfitResult(pid)
+    }
+    profitCostValuesRef.current[pid] = value
+    setProfitProductCosts(prev => prev[pid] === value ? prev : ({ ...prev, [pid]: value }))
+  }
+
+  function applyLiveProfitCost(pid: string, info: LiveProfitCost){
+    profitShopifyCostsRef.current[pid] = info
+    if(info.store) profitCostStoresRef.current[pid] = info.store
+    else delete profitCostStoresRef.current[pid]
+    setProfitShopifyCosts(prev => ({ ...prev, [pid]: info }))
+    applyProfitCostValue(pid, info.status === 'uniform' && info.product_cost != null ? String(info.product_cost) : '')
+  }
+
+  function canCalculateProfitCost(pid: string): boolean{
+    if(!usesLiveProfitCost(pid)) return true
+    const info = profitShopifyCostsRef.current[pid]
+    return !!info && info.status === 'uniform' && info.product_cost != null && !profitCostDirtyRef.current[pid] && !profitCostWritesRef.current[pid]
+  }
+
+  function renderShopifyCostHint(pid: string){
+    if(!usesLiveProfitCost(pid)) return null
+    const info = profitShopifyCosts[pid]
+    const label = !info || info.status === 'loading' ? 'Loading Shopify cost…'
+      : info.status === 'uniform' ? 'Shopify cost'
+      : info.status === 'mixed' ? 'Shopify: variant costs differ'
+      : info.status === 'incomplete' ? 'Shopify: some variant costs missing'
+      : info.status === 'missing' ? 'Shopify: cost missing' : 'Shopify cost unavailable'
+    return <span className={info?.status === 'uniform' ? 'text-slate-500' : 'text-amber-700'} title={info?.error}>{label}</span>
   }
 
   function productIdsForCampaigns(campaigns: MetaCampaignRow[], mappings: Record<string, CampaignMapping>): string[]{
     const idsOrdered: string[] = []
     const seen: Record<string, true> = {}
     for(const c of campaigns){
-      const rk = (c.campaign_id || c.name || '') as any
-      const manual = mappings[rk]
-      let pid: string | null = null
-      if(manual && manual.kind==='product' && manual.id && /^\d+$/.test(manual.id)) pid = manual.id
-      else pid = extractNumericId(c.name||'')
+      const pid = campaignProductId(c, mappings)
       if(pid && !seen[pid]){
         seen[pid] = true
         idsOrdered.push(pid)
@@ -1199,7 +1303,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   function campaignProductId(campaign: MetaCampaignRow, mappings: Record<string, CampaignMapping>): string | null{
     const rowKey = String(campaign?.campaign_id || campaign?.name || '')
     const manual = mappings[rowKey]
-    if(manual && manual.kind === 'product' && manual.id && /^\d+$/.test(String(manual.id))) return String(manual.id)
+    if(manual?.kind === 'collection') return null
+    if(manual?.kind === 'product' && /^\d+$/.test(manual.id)) return manual.id
     const pid = extractNumericId(campaign?.name || '')
     return pid && /^\d+$/.test(pid) ? pid : null
   }
@@ -1249,6 +1354,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
           zero_variants: Number(data.zero_variants ?? 0),
           zero_sizes: typeof data.zero_sizes === 'number' ? Number(data.zero_sizes || 0) : undefined,
           price: data.price ?? null,
+          tags: Array.isArray(data.tags) ? data.tags : undefined,
+          store: data.store || undefined,
         }
       }
       if(typeof data.orders === 'number') nextCounts[pid] = Number(data.orders || 0)
@@ -1451,16 +1558,11 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
       const conf = context.mappings[rowKey]
       if(!conf || conf.kind !== 'collection' || !conf.id || !/^\d+$/.test(conf.id)) continue
       context.collectionDone?.add(rowKey)
-      const rowStore = (row as any)._store || context.primaryStore
-      try{
-        const oc = await shopifyOrdersCountByCollection({ collection_id: conf.id, start: context.start, end: context.end, store: rowStore, include_closed: true, aggregate: 'sum_product_orders', date_field: 'processed' })
-        if(context.token !== ordersSeqToken.current) break
-        const count = Number(((oc as any)?.data||{})?.count ?? 0)
-        setManualCounts(prev => ({ ...prev, [rowKey]: count }))
-        if(!campaignHasSpend(row) && count > 0) setItems(prev => mergeCampaignRows(prev, [row]))
-      }catch{
-        setManualCounts(prev => ({ ...prev, [rowKey]: 0 }))
-      }
+      const rowStore = conf.store || (row as any)._store || context.primaryStore
+      const version = collectionRequestIds.current[rowKey]
+      const isCurrent = ()=> context.token === ordersSeqToken.current && version === collectionRequestIds.current[rowKey]
+      const summary = await loadCollectionSummary(rowKey, conf.id, rowStore, context, isCurrent)
+      if(summary && isCurrent() && !campaignHasSpend(row) && summary.source_count > 0) setItems(prev => mergeCampaignRows(prev, [row]))
     }
   }
 
@@ -1580,13 +1682,13 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
         const extraStoreData = await Promise.allSettled(
           effStores.slice(1).map(async st => Promise.all([campaignMappingsList(st), campaignMetaList(st)]))
         )
-        for(const r of extraStoreData){
+        for(const [extraIndex,r] of extraStoreData.entries()){
           if(r.status !== 'fulfilled') continue
           const map = ((r.value[0] as any)?.data) || {}
           allMeta = { ...allMeta, ...((r.value[1] as any)?.data || {}) }
           for(const k of Object.keys(map)){
             const v = map[k]
-            if(v && (v.kind==='product' || v.kind==='collection') && v.id && !shaped[k]) shaped[k] = { kind: v.kind, id: v.id, store: v.store }
+            if(v && (v.kind==='product' || v.kind==='collection') && v.id && !shaped[k]) shaped[k] = { kind: v.kind, id: v.id, store: v.store || effStores[extraIndex+1] }
           }
         }
       }
@@ -1619,6 +1721,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
 
       setItems(mergeCampaignRows(spendingCampaigns, zeroSpendActiveCampaigns))
       setManualIds(shaped)
+      setMappingErrors({})
       setCampaignMeta(allMeta)
 
       // Reset Shopify data + expansion state
@@ -1629,6 +1732,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
       setStoreOrdersError('')
       setStoreOrderCounts({})
       setExpanded({})
+      setCollectionSummaries({})
       setCollectionOrders({})
       setChildrenError({})
       setChildrenLoading({})
@@ -1640,6 +1744,10 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
       setAdsetsError({})
       setAdsetOrdersError({})
       setAdsetOrdersExpanded({})
+      setAdsetAdsByCampaign({})
+      setAdsetAdsLoading({})
+      setAdsetAdsError({})
+      setAdsetAdsPopup({ open: false, campaignId: '', adsetId: '' })
       setProductHydrating({})
       setVisibleProductIds({})
       hydratedProductIdsRef.current = new Set()
@@ -1730,26 +1838,102 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
     finally{ if(loadToken === loadSeqToken.current) setLoading(false) }
   }
 
-  async function loadCollectionChildren(rowKey: any, collectionId: string, rowStore = store){
-    const key = String(rowKey)
+  function collectionMetaScope(key: string){
+    const row = hydrateContextRef.current?.campaigns.find(candidate=> rowKeyOf(candidate) === key)
+    return {
+      metaStore: (row as any)?._store || store,
+      adAccount: (row as any)?._adAccount || undefined,
+      reportingTimeZone: reportingTzRef.current || browserTz || 'Africa/Casablanca',
+    }
+  }
+
+  async function loadCollectionSummary(key: string, collectionId: string, rowStore: string, range: {start:string, end:string}, isCurrent: ()=> boolean){
+    try{
+      const summary = await fetchCampaignCollectionOrders(key, collectionId, range, rowStore, true, collectionMetaScope(key))
+      if(isCurrent()) setCollectionSummaries(prev=> ({ ...prev, [key]: summary }))
+      return summary
+    }catch{
+      if(isCurrent()) setCollectionSummaries(prev=> ({ ...prev, [key]: prev[key] ?? null }))
+      return null
+    }
+  }
+
+  async function loadCollectionChildren(key: string, collectionId: string, rowStore: string){
     const loadToken = loadSeqToken.current
-    const requestId = (collectionRequestIds.current[key] || 0) + 1
-    collectionRequestIds.current[key] = requestId
-    const isCurrent = ()=> loadToken === loadSeqToken.current && collectionRequestIds.current[key] === requestId
+    const version = collectionRequestIds.current[key]
+    const isCurrent = ()=> loadToken === loadSeqToken.current && version === collectionRequestIds.current[key]
     setChildrenLoading(prev=> ({ ...prev, [key]: true }))
     setChildrenError(prev=> ({ ...prev, [key]: '' }))
     try{
-      const result = await fetchCampaignCollectionOrders(key, collectionId, effectiveYmdRange(datePreset), rowStore)
-      if(result.error) throw new Error(result.error)
-      if(!Array.isArray(result.data?.product_ids)) throw new Error('Collection UTM orders are unavailable')
-      if(isCurrent()) setCollectionOrders(prev=> ({ ...prev, [key]: result.data }))
-      // The main Orders column keeps total product sales, as for product campaigns.
-      // Only this drilldown shows campaign-attributed UTM orders.
+      const data = await fetchCampaignCollectionOrders(key, collectionId, displayedOrderRange(), rowStore, false, collectionMetaScope(key))
+      if(isCurrent()){
+        setCollectionOrders(prev=> ({ ...prev, [key]: data }))
+        setCollectionSummaries(prev=> ({ ...prev, [key]: data }))
+      }
     }catch(e:any){
-      if(isCurrent()) setChildrenError(prev=> ({ ...prev, [key]: e?.message || 'Collection UTM orders are unavailable' }))
+      if(isCurrent()){
+        setChildrenError(prev=> ({ ...prev, [key]: e?.message || 'Collection order details are unavailable' }))
+        setCollectionSummaries(prev=> ({ ...prev, [key]: prev[key] ?? null }))
+      }
     }finally{
       if(isCurrent()) setChildrenLoading(prev=> ({ ...prev, [key]: false }))
     }
+  }
+
+  function displayedOrderRange(){
+    const active = hydrateContextRef.current
+    return active ? { start: active.start, end: active.end } : effectiveYmdRange(datePreset)
+  }
+
+  async function changeMapping(key: string, rowStore: string, mapping: CampaignMapping | null){
+    if(mapping && !/^\d+$/.test(mapping.id)) return
+    const token = loadSeqToken.current
+    setMappingSaving(prev => ({ ...prev, [key]: true }))
+    setMappingErrors(prev => withoutRow(prev, key))
+    try{
+      const result = mapping
+        ? await campaignMappingUpsert({ campaign_key: key, kind: mapping.kind, id: mapping.id, store: rowStore })
+        : await campaignMappingDelete(key, rowStore)
+      if(result.error || !result.data) throw new Error(result.error || 'The store did not confirm the change')
+    }catch(e:any){
+      if(token === loadSeqToken.current) setMappingErrors(prev => ({ ...prev, [key]: `Could not save campaign mapping. ${e?.message || e}` }))
+      return false
+    }finally{
+      setMappingSaving(prev => withoutRow(prev, key))
+    }
+
+    if(token !== loadSeqToken.current) return true
+    const version = (collectionRequestIds.current[key] || 0) + 1
+    collectionRequestIds.current[key] = version
+    const isCurrent = ()=> token === loadSeqToken.current && version === collectionRequestIds.current[key]
+    const update = (current: Record<string, CampaignMapping>) => mapping ? { ...current, [key]: mapping } : withoutRow(current, key)
+    if(hydrateContextRef.current) hydrateContextRef.current.mappings = update(hydrateContextRef.current.mappings)
+    setManualIds(update)
+    setManualDrafts(prev=> withoutRow(prev, key))
+    setManualCounts(prev=> withoutRow(prev, key))
+    setCollectionSummaries(prev=> withoutRow(prev, key))
+    setCollectionOrders(prev=> withoutRow(prev, key))
+    setChildrenError(prev=> withoutRow(prev, key))
+    setChildrenLoading(prev=> withoutRow(prev, key))
+    setAdsetOrdersByCampaign(prev=> withoutRow(prev, key))
+    setAdsetsExpanded(prev=> withoutRow(prev, key))
+    setAdsetAdsByCampaign(prev=> withoutRow(prev, key))
+    setAdsetAdsLoading(prev=> withoutRow(prev, key))
+    setAdsetAdsError(prev=> withoutRow(prev, key))
+    setExpanded(prev=> withoutRow(prev, key))
+    if(mapping?.kind === 'collection' && !profitMode){
+      await loadCollectionSummary(key, mapping.id, rowStore, displayedOrderRange(), isCurrent)
+    }else if(mapping?.kind === 'product'){
+      if(profitMode){
+        try{
+          const brief = await shopifyProductsBrief({ ids: [mapping.id], store: rowStore, fresh_inventory: true })
+          if(isCurrent()) setProductBriefs(prev=> ({ ...prev, ...brief.data }))
+        }catch{}
+      }else{
+        enqueueProductHydration([mapping.id], { priority: true, resetRetries: true })
+      }
+    }
+    return true
   }
 
   function applyCampaignMetaSummary(incoming?: Record<string, CampaignMetaRecord>){
@@ -1866,6 +2050,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
       const message = 'Meta has temporarily limited requests. Wait until the retry time below.'
       setAdsetsError(prev => ({ ...prev, [cid]: message }))
       setAdsetOrdersError(prev => ({ ...prev, [cid]: message }))
+      setAdsetAdsError(prev => ({ ...prev, [cid]: message }))
       return
     }
     const orderStore = mapping?.store || metaStore
@@ -1908,9 +2093,12 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
           setAdsetsByCampaign(prev => ({ ...prev, [cid]: data }))
           if(data.some(row => row.insights_error)) setAdsetsError(prev => ({ ...prev, [cid]: 'Some Meta spend insights could not be loaded.' }))
         }, setAdsetsLoading, setAdsetsError) : Promise.resolve(),
-      force || !adsetOrdersByCampaign[cid] || adsetOrdersError[cid] ? run('orders',
-        () => fetchCampaignAdsetOrders(cid, range, orderStore, mapping?.kind !== 'collection' && selectedStores.length > 1 ? selectedStores : undefined, mapping?.kind, metaStore, adAccount),
+      mapping?.kind !== 'collection' && (force || !adsetOrdersByCampaign[cid] || adsetOrdersError[cid]) ? run('orders',
+        () => fetchCampaignAdsetOrders(cid, range, orderStore, selectedStores.length > 1 ? selectedStores : undefined, mapping?.kind, metaStore, adAccount),
         data => setAdsetOrdersByCampaign(prev => ({ ...prev, [cid]: data })), setAdsetOrdersLoading, setAdsetOrdersError) : Promise.resolve(),
+      force || !adsetAdsByCampaign[cid] || adsetAdsError[cid] ? run('ads',
+        () => fetchCampaignAdsetAds(cid, { store: metaStore, adAccount: adAccount || undefined, refresh: force }),
+        data => setAdsetAdsByCampaign(prev => ({ ...prev, [cid]: data })), setAdsetAdsLoading, setAdsetAdsError) : Promise.resolve(),
     ])
   }
 
@@ -2129,12 +2317,86 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   // Resolve owners from the database and Shopify vendors (operator view only).
   const ownerStoresKey = normalizeStoreList(selectedStores, storeOptions).join(',')
   useEffect(()=>{
+    const readSeq = ++profitShopifyReadSeq.current
+    if(embedded || !profitMode || !ownerReportIdsKey || loading) return
+    const ids = ownerReportIdsKey.split(',')
+    const liveStores = uniqueStores([...selectedStores, store]).filter((value): value is string => !!value && LIVE_COST_STORES.has(value))
+    if(!liveStores.length) return
+    let cancelled = false
+    let pending = false
+    let queued = false
+    const costContext = profitCostContextRef.current
+    const protectedCost = (pid: string, versions: Record<string, number>) => profitCostDirtyRef.current[pid] || profitCostFocusRef.current[pid] || profitCostWritesRef.current[pid] || (profitCostEditsRef.current[pid] || 0) !== (versions[pid] || 0)
+    async function refreshCosts(){
+      if(cancelled || document.visibilityState === 'hidden') return
+      if(pending){ queued = true; return }
+      pending = true
+      queued = false
+      const versions = { ...profitCostEditsRef.current }
+      const readVersions = Object.fromEntries(ids.map(pid => {
+        const version = (profitCostReadsRef.current[pid] || 0) + 1
+        profitCostReadsRef.current[pid] = version
+        return [pid, version]
+      }))
+      for(const pid of ids){
+        if(!usesLiveProfitCost(pid) || protectedCost(pid, versions)) continue
+        const previous = profitShopifyCostsRef.current[pid]
+        if(!previous || (previous.store && !liveStores.includes(previous.store))){
+          delete profitCostStoresRef.current[pid]
+          applyLiveProfitCost(pid, { status: 'loading', product_cost: null })
+        }
+      }
+      try{
+        const responses = await Promise.allSettled(liveStores.map(productStore => shopifyProductCostsRead({ store: productStore, product_ids: ids })))
+        if(cancelled || readSeq !== profitShopifyReadSeq.current || costContext !== profitCostContextRef.current) return
+        for(const pid of ids){
+          if(!usesLiveProfitCost(pid)) continue
+          const matches: ShopifyProductUnitCost[] = []
+          const errors: string[] = []
+          responses.forEach((response, index) => {
+            if(response.status !== 'fulfilled'){ errors.push('Shopify cost request failed'); return }
+            const info = response.value.data?.[pid]
+            if(info && info.product_id === pid && info.store === liveStores[index]) matches.push(info)
+            const failure = response.value.errors?.find(item => item.product_id === pid)
+            if(failure) errors.push(failure.error)
+          })
+          if(matches.length === 1) profitCostStoresRef.current[pid] = matches[0].store
+          if(protectedCost(pid, versions) || readVersions[pid] !== profitCostReadsRef.current[pid]) continue
+          if(matches.length === 1){
+            applyLiveProfitCost(pid, matches[0])
+          }else{
+            applyLiveProfitCost(pid, { status: 'unavailable', product_cost: null, error: matches.length > 1 ? 'Product found in multiple selected stores. Select one store.' : errors.join('; ') || 'Product not found in the selected Shopify stores.' })
+          }
+        }
+      }finally{
+        pending = false
+        if(queued && !cancelled) void refreshCosts()
+      }
+    }
+    void refreshCosts()
+    const timer = window.setInterval(() => void refreshCosts(), 60000)
+    const resume = () => { if(document.visibilityState === 'visible') void refreshCosts() }
+    window.addEventListener('focus', resume)
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('ptos-product-cost-updated', resume)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', resume)
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('ptos-product-cost-updated', resume)
+    }
+  }, [ownerReportIdsKey, ownerStoresKey, embedded, profitMode, loading, store])
+  useEffect(()=>{
     if(embedded || !ownerReportIdsKey || loading) return
     let cancelled = false
     let pending = false
+    let refreshQueued = false
     async function syncOwners(refresh = false){
-      if(pending || document.visibilityState === 'hidden') return
+      if(document.visibilityState === 'hidden') return
+      if(pending){ if(refresh) refreshQueued = true; return }
       pending = true
+      refreshQueued = false
       const seq = ++productOwnersSeq.current
       const editVersions = { ...ownerEditsRef.current }
       try{
@@ -2149,7 +2411,10 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
           }
           return next
         })
-      }catch{}finally{ pending = false }
+      }catch{}finally{
+        pending = false
+        if(refreshQueued && !cancelled) void syncOwners(true)
+      }
     }
     // Refresh the vendor even when the same products survive a dashboard reload.
     void syncOwners(true)
@@ -2157,11 +2422,13 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
     const resume = () => { if(document.visibilityState === 'visible') void syncOwners(true) }
     window.addEventListener('focus', resume)
     document.addEventListener('visibilitychange', resume)
+    window.addEventListener('ptos-product-cost-updated', resume)
     return () => {
       cancelled = true
       window.clearInterval(timer)
       window.removeEventListener('focus', resume)
       document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('ptos-product-cost-updated', resume)
     }
   }, [ownerReportIdsKey, ownerStoresKey, embedded, loading, store])
 
@@ -2182,7 +2449,9 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   },[])
   useEffect(()=>{
     const requestSeq = ++profitCostsLoadSeq.current
-    const storesToLoad = uniqueStores([...selectedStores, store]).filter((value): value is string => !!value)
+    const editVersions = { ...profitCostEditsRef.current }
+    const storesToLoad = uniqueStores([...selectedStores, store]).filter((value): value is string => !!value && (embedded || !LIVE_COST_STORES.has(value)))
+    if(!storesToLoad.length) return
     ;(async()=>{
       const results = await Promise.allSettled(storesToLoad.map(selectedStore => profitCostsList(selectedStore)))
       if(requestSeq !== profitCostsLoadSeq.current) return
@@ -2196,9 +2465,22 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
           loadedCosts[productId] = String(saved.product_cost)
         }
       }
-      if(loadedAnyStore) setProfitProductCosts(loadedCosts)
+      if(loadedAnyStore) for(const [pid, value] of Object.entries(loadedCosts)){
+        profitFallbackCostsRef.current[pid] = value
+        if(profitCostDirtyRef.current[pid] || profitCostFocusRef.current[pid] || profitCostWritesRef.current[pid] || (profitCostEditsRef.current[pid] || 0) !== (editVersions[pid] || 0)) continue
+        if(!embedded && profitShopifyCostsRef.current[pid]?.store) continue
+        applyProfitCostValue(pid, value)
+      }
     })()
-  }, [selectedStores, store])
+  }, [selectedStores, store, embedded])
+  useEffect(()=>{
+    for(const [pid, value] of Object.entries(profitFallbackCostsRef.current)){
+      const knownStore = profitKnownStoresRef.current[pid]
+      if(!embedded && (!knownStore || LIVE_COST_STORES.has(knownStore))) continue
+      if(profitCostDirtyRef.current[pid] || profitCostFocusRef.current[pid] || profitCostWritesRef.current[pid]) continue
+      applyProfitCostValue(pid, value)
+    }
+  }, [productBriefs, embedded])
   const initialLoadDone = useRef(false)
   useEffect(()=>{
     const loadAccounts = async () => {
@@ -2246,39 +2528,25 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
     })()
   }, [])
 
-  function getId(row: MetaCampaignRow){
-    return (row.name||'').trim()
-  }
   function getOrders(row: MetaCampaignRow){
-    const id = getId(row)
-    // If manual mapping exists for this row, prefer it
-    const rowKey = (row.campaign_id || row.name || '') as any
-    const manual = (manualIds as any)[rowKey]
-    if(manual && manualCounts[String(rowKey)]!=null){
-      return manualCounts[String(rowKey)]
-    }
-    const pid = extractNumericId(id)
+    const rowKey = rowKeyOf(row)
+    const manual = manualIds[rowKey]
+    if(manual?.kind === 'collection') return collectionSummaries[rowKey]?.source_count ?? null
+    if(manual?.kind === 'product' && manualCounts[rowKey] != null) return manualCounts[rowKey]
+    const pid = getProductIdForRow(row)
     if(!pid) return null
     const v = shopifyCounts[pid]
     return typeof v==='number'? v : null
   }
   function getInventory(row: MetaCampaignRow){
-    const rowKey = (row.campaign_id || row.name || '') as any
-    const manual = (manualIds as any)[rowKey]
-    let pid: string | null = null
-    if(manual && manual.kind==='product' && manual.id) pid = manual.id
-    else pid = extractNumericId(getId(row))
+    const pid = getProductIdForRow(row)
     if(!pid) return null
     const brief = productBriefs[pid]
     if(!brief) return null
     return typeof brief.total_available==='number'? brief.total_available : null
   }
   function getZeroVariants(row: MetaCampaignRow){
-    const rowKey = (row.campaign_id || row.name || '') as any
-    const manual = (manualIds as any)[rowKey]
-    let pid: string | null = null
-    if(manual && manual.kind==='product' && manual.id) pid = manual.id
-    else pid = extractNumericId(getId(row))
+    const pid = getProductIdForRow(row)
     if(!pid) return null
     const brief = productBriefs[pid]
     if(!brief) return null
@@ -2327,12 +2595,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   }
 
   function getProductIdForRow(r: MetaCampaignRow): string | null{
-    const rk = rowKeyOf(r) as any
-    const manual = (manualIds as any)[rk]
-    if(manual && manual.kind==='product' && manual.id && /^\d+$/.test(String(manual.id))) return String(manual.id)
-    const pid = extractNumericId((r.name||'').trim())
-    if(pid && /^\d+$/.test(pid)) return pid
-    return null
+    return campaignProductId(r, manualIds)
   }
 
   function getOrdersByProductId(pid: string): number | null{
@@ -2425,7 +2688,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
       map[parentMetricKey(p)] = parentMetric(p)
     }
     return map
-  }, [parentRows, shopifyCounts, productBriefs, manualIds, manualCounts, manualCountsByPid])
+  }, [parentRows, shopifyCounts, productBriefs, manualIds, manualCounts, manualCountsByPid, collectionSummaries])
 
   function compareParents(a: ParentRow, b: ParentRow){
     const am = (parentMetrics[parentMetricKey(a)] || parentMetric(a)) as any
@@ -2772,18 +3035,11 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
     if(!pid || !/^\d+$/.test(pid)){ alert('Select a valid product ID group.'); return }
     const keys = Object.keys(selectedKeys).filter(k=> !!selectedKeys[k])
     if(keys.length===0){ alert('Select at least 1 campaign to add.'); return }
-    // Assign selected campaigns to the target product id (so they auto-merge into one group row)
-    setManualIds(prev=> {
-      const next = { ...prev }
-      for(const rk of keys){
-        ;(next as any)[rk] = { kind:'product', id: pid, store }
-      }
-      return next
-    })
-    for(const rk of keys){
-      try{ await campaignMappingUpsert({ campaign_key: String(rk), kind: 'product', id: pid, store }) }catch{}
+    for(const key of keys){
+      const rowStore = manualIds[key]?.store || store
+      const saved = await changeMapping(key, rowStore, { kind: 'product', id: pid, store: rowStore })
+      if(saved) toggleSelect(key, false)
     }
-    clearSelection()
   }
 
   function toggleSort(key: typeof sortKey){
@@ -2827,6 +3083,46 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
     finally{ setVariantInventoryLoading(prev => ({ ...prev, [pid]: false })) }
   }
 
+  async function resolveProductControlTarget(pid: string): Promise<ProductControlTarget>{
+    // Every mutation targets the store that actually returned this product.
+    // Never infer a write destination from the first selected store.
+    const knownStore = productBriefs[pid]?.store
+    const candidates = knownStore ? [knownStore] : storesForProduct(pid, true).filter((value): value is string => !!value)
+    const stores = [...new Set(candidates)]
+    const results = await Promise.allSettled(stores.map(async productStore => {
+      const response = await shopifyProductsBrief({ ids: [pid], store: productStore, fresh_inventory: true })
+      if(response.error) throw new Error(response.error)
+      const brief = response.data?.[pid]
+      return brief ? {brief, store: productStore} : null
+    }))
+    const matches = results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : [])
+    if(matches.length !== 1) throw new Error(matches.length > 1
+      ? 'This product was found in more than one store. Select its store and reload before editing.'
+      : 'The product and store could not be verified. Refresh the page and try again.')
+    const {brief, store: productStore} = matches[0]
+    if(!Array.isArray(brief.tags)) throw new Error('Current product tags could not be loaded. Please reload and try again.')
+    setProductBriefs(previous => ({...previous, [pid]: {...brief, store: productStore}}))
+    return {product_id: pid, store: productStore, tags: brief.tags}
+  }
+
+  function applyProductTags(target: ProductControlTarget){
+    setProductBriefs(previous => ({...previous, [target.product_id]: {...previous[target.product_id], tags: target.tags, store: target.store}}))
+  }
+
+  async function refreshControlledProduct(target: ProductControlTarget){
+    const pid = target.product_id
+    setVariantInventoryCache(previous => { const next = {...previous}; delete next[pid]; return next })
+    setProductBriefs(previous => { const next = {...previous}; delete next[pid]; return next })
+    const [briefResponse, inventoryResponse] = await Promise.all([
+      shopifyProductsBrief({ids: [pid], store: target.store, fresh_inventory: true}),
+      shopifyProductVariantsInventory({product_id: pid, store: target.store}),
+    ])
+    if(briefResponse.error || inventoryResponse.error || !briefResponse.data?.[pid]) throw new Error('Reload the page to see the latest inventory.')
+    setProductBriefs(previous => ({...previous, [pid]: {...briefResponse.data[pid], store: target.store}}))
+    const inventory = normalizeInventoryData(inventoryResponse.data)
+    if(inventory) setVariantInventoryCache(previous => ({...previous, [pid]: inventory}))
+  }
+
   const profitSummary = useMemo(()=>{
     return Object.entries(profitResults).reduce((summary, [productId, result])=>{
       const availableItems = Math.max(0, Number(productBriefs[productId]?.total_available || 0))
@@ -2866,7 +3162,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
         const cid = String(row.campaign_id||'')
         const rkSelf = (row.campaign_id || row.name || '') as any
         const confSelf = (manualIds as any)[rkSelf]
-        const pidSelf = (confSelf && confSelf.kind==='product' && confSelf.id) ? confSelf.id : extractNumericId((row.name||'').trim())
+        const pidSelf = getProductIdForRow(row)
         const ct = (row as any)?.created_time
         let ageDays: number|undefined = undefined
         if(ct){ const diff = Date.now() - new Date(ct).getTime(); ageDays = Math.max(0, Math.floor(diff / (1000*60*60*24))) }
@@ -3024,10 +3320,22 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   // Owners are the operator's own team (CAMPAIGN_OWNERS); a Sendo merchant has
   // its own, so the embedded view drops the Owner column, filter and panel.
   // The PO column is operator-only, like the Owner column.
-  const tableColSpan = (profitMode ? 10 : 16) - (embedded ? (profitMode ? 1 : 2) : 0)
+  const tableColSpan = (profitMode ? 10 : 17) - (embedded ? (profitMode ? 1 : 3) : 0)
 
   const incompleteActionTasks = actionTasks.filter(t => !t.done).length
   const rangeLabel = datePreset==='custom' ? `${customStart||'—'} → ${customEnd||'—'}` : presetLabel(datePreset)
+  // All-time search widens the campaign lookup. Orders keep the operator's selected window.
+  const deliveryRange = effectiveYmdRange(datePreset === 'maximum' ? preSearchPresetRef.current || 'last_7d_incl_today' : datePreset)
+  const workspaceStore = embedded ? normalizeStoreValue(embeddedWorkspace()) : ''
+  function renderDeliveryIssues(productId: string, name: string, rows: MetaCampaignRow[]) {
+    const mappings = rows.map(row => manualIds[rowKeyOf(row)]).filter(mapping => mapping?.kind !== 'collection')
+    if (!mappings.length || !/^\d+$/.test(productId)) return null
+    const mappedStores = normalizeStoreList(mappings.map(mapping => mapping?.store || ''))
+    const stores = embedded ? [workspaceStore].filter(Boolean) : mappedStores.length ? mappedStores : selectedStores
+    if (!stores.length) return null
+    return <ProductDeliveryIssues key={JSON.stringify([productId, stores, selectedStores, deliveryRange.start, deliveryRange.end])}
+      productId={productId} productName={name} stores={stores} {...deliveryRange}/>
+  }
 
   const tableHeader = (
             <thead className="border-b border-slate-200 bg-slate-50/80">
@@ -3111,6 +3419,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                     {!embedded && <th className="px-2 py-2.5 font-semibold text-right" title={poError || (poWindow ? `Purchase orders ${poWindow.from} → ${poWindow.to}` : 'Purchase orders, last 5 days')}>
                       PO <span className="font-medium normal-case text-slate-400">5d</span>{poError && <span className="ml-0.5 text-rose-500">!</span>}
                     </th>}
+                    {!embedded && <th className="min-w-[165px] px-2 py-2.5 font-semibold">Product tags</th>}
                     <th className="w-[140px] px-2 py-2.5 font-semibold">Life days</th>
                   </>
                 )}
@@ -3122,7 +3431,10 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
   return (
     <div className="min-h-screen w-full bg-slate-50 font-[Inter,ui-sans-serif,system-ui,-apple-system,'Segoe_UI',Roboto,sans-serif] text-slate-800 antialiased">
       {invHover && <ProductInventoryPanel productId={invHover.pid} data={variantInventoryCache[invHover.pid]} loading={!!variantInventoryLoading[invHover.pid]}
-        anchor={invHover.anchor} onClose={() => setInvHover(null)} />}
+        anchor={invHover.anchor} onClose={() => setInvHover(null)}
+        onZeroInventory={embedded ? undefined : () => { setZeroInventoryProduct(invHover.pid); setInvHover(null) }} />}
+      {zeroInventoryProduct && <ZeroProductInventoryDialog productId={zeroInventoryProduct} resolveProduct={resolveProductControlTarget}
+        onUpdated={refreshControlledProduct} onClose={() => setZeroInventoryProduct(null)} />}
       {poOpen && <AnchoredPopover anchor={poOpen.anchor} onClose={() => setPoOpen(null)} width={440} label="Purchase orders">
         <PurchaseOrdersPanel orders={purchaseOrdersByProduct[poOpen.pid] || []} productId={poOpen.pid} dateFrom={poWindow?.from} dateTo={poWindow?.to} />
       </AnchoredPopover>}
@@ -3300,11 +3612,16 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                 setManualCounts({})
                 setStoreOrdersTotal(null)
                 setExpanded({})
+                setCollectionSummaries({})
                 setCollectionOrders({})
                 setChildrenError({})
                 setAdsetsExpanded({})
                 setAdsetsByCampaign({})
                 setAdsetOrdersByCampaign({})
+                setAdsetAdsByCampaign({})
+                setAdsetAdsLoading({})
+                setAdsetAdsError({})
+                setAdsetAdsPopup({ open: false, campaignId: '', adsetId: '' })
                 if(next) ++ordersSeqToken.current
                 load(undefined, { stores: selectedStores, adAccounts: selectedAdAccounts, profit: next })
               }}
@@ -3315,6 +3632,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
             </span>
             Profit mode
           </label>
+          {!embedded && <ProductCostEditor initialStore={selectedStores[0]} />}
           {profitMode && (
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-500">
               Service / order
@@ -3426,14 +3744,19 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
               </KpiTile>
           )}
 
-          {!profitMode && <KpiTile label="Product orders" value={fmtInt(tableOrdersTotal)} sub="product matches" hint="Meta time">
+          {!profitMode && tableTotals.collectionRows > 0 && <KpiTile label="Tracked collection orders" value={tableTotals.collectionOrders ?? '—'} sub={`Collection CPP ${tableTotals.collectionCpp != null ? fmtCurrency(tableTotals.collectionCpp) : '—'}`} hint="Campaign attribution">
+            <p className="text-[10px] text-slate-500">Orders traced to a collection campaign</p>
+          </KpiTile>}
+          {!profitMode && (tableTotals.productRows > 0 || !tableTotals.collectionRows) && <KpiTile label="Product orders" value={fmtInt(tableTotals.productOrders)} sub="product matches" hint="Meta time">
             <p className="text-[10px] text-slate-500" title="One order containing multiple products can count in multiple product rows. These counts include all sales of the mapped products and do not prove ad attribution.">Counts can overlap across products</p>
           </KpiTile>}
 
           {!profitMode && (
             <KpiTile
-              label="True CPP"
-              value={totalCPP!=null ? fmtCurrency(totalCPP) : '—'}
+              label={tableTotals.collectionRows && tableTotals.productRows ? 'Product CPP' : 'True CPP'}
+              value={tableTotals.productRows || !tableTotals.collectionRows
+                ? (tableTotals.productCpp != null ? fmtCurrency(tableTotals.productCpp) : '—')
+                : (tableTotals.collectionCpp != null ? fmtCurrency(tableTotals.collectionCpp) : '—')}
               sub={`blended ${storeCPP!=null ? fmtCurrency(storeCPP) : '—'}`}
               hint={<span className="flex items-center gap-1.5 tabular-nums">
                 <span className="flex items-center gap-0.5"><span className="h-1.5 w-1.5 rounded-sm bg-emerald-500"/>{analytics.bands.good}</span>
@@ -3477,11 +3800,14 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                       key={owner}
                       onClick={()=> setOwnerFilter(on ? '' : owner)}
                       className={`group min-w-0 rounded-md px-1 py-0.5 text-left transition-colors ${on ? 'bg-blue-50 ring-1 ring-blue-200' : 'hover:bg-slate-50'}`}
-                      title={`${owner}: ${fmtCurrency(st.spend)} spend · ${fmtInt(st.orders)} orders · ${st.trueCpp!=null ? fmtCurrency(st.trueCpp) : '—'} tCPP. Click to filter.`}
+                      title={`${owner} · ${fmtCurrency(st.spend)} spend · Click to filter`}
                     >
                       <div className="flex items-baseline justify-between gap-1 text-xs leading-none">
                         <span className="truncate font-semibold capitalize text-slate-800">{owner}</span>
-                        <span className="tabular-nums text-slate-500"><span className="font-semibold text-slate-800">{st.trueCpp!=null ? fmtCurrency(st.trueCpp) : '—'}</span> · {fmtInt(st.orders)}</span>
+                        <span className="text-right tabular-nums text-slate-500">
+                          {(st.productRows > 0 || !st.collectionRows) && <span className="block">{st.productCpp != null ? fmtCurrency(st.productCpp) : '—'} · {st.productOrders}{st.collectionRows ? ' product orders' : ''}</span>}
+                          {st.collectionRows > 0 && <span className="block">{st.collectionCpp != null ? fmtCurrency(st.collectionCpp) : '—'} · {st.collectionOrders ?? '—'} tracked</span>}
+                        </span>
                       </div>
                       <div className="mt-1 h-1.5 w-full rounded-full bg-slate-100">
                         <div className={`h-full rounded-full transition-all duration-500 ${on ? 'bg-blue-600' : 'bg-blue-400 group-hover:bg-blue-500'}`} style={{ width: `${(st.spend / ownerMaxSpend) * 100}%` }} />
@@ -3766,10 +4092,11 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                             ><ChevronRight className={`h-3.5 w-3.5 transition-transform ${groupExpanded[pid] ? 'rotate-90' : ''}`}/></button>}
                             <div className="min-w-0 flex-1">
                               <span className="break-words text-sm font-semibold leading-snug text-slate-900">{d.primary.name || `Product ${pid}`}</span>
-                              <span className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                              <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs font-medium text-slate-500">
                                 <span>#{pid}</span>
                                 {renderOwnerSignal(pid)}
                                 <span className="rounded-full bg-white/80 px-1.5 py-px font-semibold text-slate-700 ring-1 ring-slate-900/10">{d.rows.length} campaigns</span>
+                                {renderDeliveryIssues(pid, d.primary.name || 'Product', d.rows)}
                               </span>
                             </div>
                           </div>
@@ -3779,16 +4106,20 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                 <span>Product cost</span>
                                 <input
                                   type="number"
-                                  min={0}
+                                  min={0.01}
                                   step="0.01"
+                                  aria-label={`Product cost ${pid}`}
+                                  disabled={!!profitCostSaving[pid]}
                                   value={profitProductCosts[pid] || ''}
                                   placeholder="0"
                                   onChange={(e)=> updateProfitProductCost(pid, e.target.value)}
-                                  onBlur={(e)=> void saveProfitProductCost(pid, e.currentTarget.value)}
+                                  onFocus={()=> { profitCostFocusRef.current[pid] = true }}
+                                  onBlur={(e)=> { delete profitCostFocusRef.current[pid]; void saveProfitProductCost(pid, e.currentTarget.value) }}
                                   onKeyDown={(e)=> { if(e.key === 'Enter') e.currentTarget.blur() }}
                                   className="w-14 bg-transparent outline-none text-right font-semibold"
                                 />
                               </label>
+                              {renderShopifyCostHint(pid)}
                               {profitCostSaving[pid] && <span className="text-amber-600">Saving…</span>}
                               {!profitCostSaving[pid] && profitCostSaved[pid] && <span className="text-emerald-600">Saved</span>}
                               {!profitCostSaving[pid] && profitCostErrors[pid] && <span className="text-rose-600" title={profitCostErrors[pid]}>Save failed</span>}
@@ -3914,6 +4245,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                             {!embedded && <td className="px-2 py-2 text-right">
                               {renderPurchaseOrdersCell(pid)}
                             </td>}
+                            {!embedded && <td className="px-2 py-2"><ProductTagsCell productId={pid} tags={brief?.tags} loading={hydratingBrief}
+                              resolveProduct={resolveProductControlTarget} onUpdated={applyProductTags} /></td>}
                             <td className="w-[140px] px-2 py-2">
                               {renderLifeDays(d.rows)}
                             </td>
@@ -3925,7 +4258,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                             <>
                               <button
                                 title="Calculate profit"
-                                disabled={!!profitLoading[pid]}
+                                disabled={!!profitLoading[pid] || !canCalculateProfitCost(pid)}
                                 onClick={()=> calculateGroupProfit(pid, Number(m.spend||0))}
                                 className={`${UI.icon} text-emerald-600 ${profitLoading[pid] ? 'animate-pulse' : ''}`}
                               ><Calculator className="w-3.5 h-3.5"/></button>
@@ -3948,9 +4281,12 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                           {!profitMode && <button
                             title="Performance"
                             onClick={async()=>{
+                              const requestId = ++perfRequestId.current
                               setPerfOpen(true)
                               setPerfLoading(true)
+                              setPerfMetrics([])
                               setPerfOrders([])
+                              setPerfError('')
                               try{
                                 const campaignIds = (d.rows||[]).map((r:any)=> String(r.campaign_id||'')).filter(Boolean)
                                 setPerfCampaign({ id: pid, name: d.primary.name || `Product ${pid}` })
@@ -3969,11 +4305,14 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                   }
                                 }
                                 const mergedDays = Object.values(dateMap).sort((a,b) => a.date.localeCompare(b.date))
+                                if(requestId !== perfRequestId.current) return
                                 setPerfMetrics(mergedDays)
                                 const ordersPerDay = await loadPerformanceOrdersByDay(mergedDays, { productId: pid })
-                                setPerfOrders(ordersPerDay)
+                                if(requestId === perfRequestId.current) setPerfOrders(ordersPerDay)
+                              }catch(e:any){
+                                if(requestId === perfRequestId.current) setPerfError(e?.message || 'Performance is unavailable')
                               }finally{
-                                setPerfLoading(false)
+                                if(requestId === perfRequestId.current) setPerfLoading(false)
                               }
                             }}
                             className={`${UI.icon} text-blue-600`}
@@ -4008,7 +4347,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                 // Resolve product id from manual mapping (product) or numeric id in name
                 const rkSelf = (c.campaign_id || c.name || '') as any
                 const confSelf = (manualIds as any)[rkSelf]
-                const pidSelf = (confSelf && confSelf.kind==='product' && confSelf.id)? confSelf.id : extractNumericId((c.name||'').trim())
+                const pidSelf = getProductIdForRow(c)
                 const ownerProductId = getProductIdForRow(c)
                 const briefSelf = pidSelf? productBriefs[pidSelf] : undefined
                 const img = briefSelf? briefSelf.image : null
@@ -4019,7 +4358,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                 const hasAnyPid = !!pidSelf
                 const hydrating = pidSelf ? (productHydrating[pidSelf] || {}) : {}
                 const hydratingBrief = !!hydrating.brief
-                const hydratingOrders = !!hydrating.orders
+                const hydratingOrders = confSelf?.kind === 'collection' ? collectionSummaries[rowKey] === undefined : !!hydrating.orders
                 const paidOrdersSelf = pidSelf ? profitPaidCounts[pidSelf] : undefined
                 const profitResultSelf = pidSelf ? profitResults[pidSelf] : undefined
                 const deliveryRateResultSelf = pidSelf ? deliveryRateResults[pidSelf] : undefined
@@ -4066,7 +4405,10 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                         ><ChevronRight className={`h-3.5 w-3.5 transition-transform ${adsetsExpanded[String(c.campaign_id||'')] ? 'rotate-90' : ''}`}/></button>}
                         <span className="min-w-0 flex-1">
                           <span className={`block break-words leading-snug ${isChild ? 'text-[13px] font-medium text-slate-700' : 'text-sm font-semibold text-slate-900'}`}>{c.name||'-'}</span>
-                          {!isChild && pidSelf && <span className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-slate-500"><span>#{pidSelf}</span>{renderOwnerSignal(pidSelf)}</span>}
+                          {!isChild && pidSelf && <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs font-medium text-slate-500">
+                            <span>#{pidSelf}</span>{renderOwnerSignal(pidSelf)}
+                            {renderDeliveryIssues(pidSelf, c.name || 'Product', [c])}
+                          </span>}
                         </span>
                       </div>
                       {!profitMode && (()=>{
@@ -4089,16 +4431,20 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                             <span>Product cost</span>
                             <input
                               type="number"
-                              min={0}
+                              min={0.01}
                               step="0.01"
+                              aria-label={`Product cost ${pidSelf}`}
+                              disabled={!!profitCostSaving[pidSelf]}
                               value={profitProductCosts[pidSelf] || ''}
                               placeholder="0"
                               onChange={(e)=> updateProfitProductCost(pidSelf, e.target.value)}
-                              onBlur={(e)=> void saveProfitProductCost(pidSelf, e.currentTarget.value)}
+                              onFocus={()=> { profitCostFocusRef.current[pidSelf] = true }}
+                              onBlur={(e)=> { delete profitCostFocusRef.current[pidSelf]; void saveProfitProductCost(pidSelf, e.currentTarget.value) }}
                               onKeyDown={(e)=> { if(e.key === 'Enter') e.currentTarget.blur() }}
                               className="w-14 bg-transparent outline-none text-right font-semibold"
                             />
                           </label>
+                          {renderShopifyCostHint(pidSelf)}
                           {profitCostSaving[pidSelf] && <span className="text-amber-600">Saving…</span>}
                           {!profitCostSaving[pidSelf] && profitCostSaved[pidSelf] && <span className="text-emerald-600">Saved</span>}
                           {!profitCostSaving[pidSelf] && profitCostErrors[pidSelf] && <span className="text-rose-600" title={profitCostErrors[pidSelf]}>Save failed</span>}
@@ -4138,8 +4484,9 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                           return (
                             <>
                               <select
+                                aria-label="Mapping type"
                                 value={draft.kind}
-                                onChange={(e)=> setManualDrafts(prev=> ({ ...prev, [rk]: { ...(prev[rk]||{ id:'', kind:'product' }), kind: (e.target.value as any) } }))}
+                                onChange={(e)=> setManualDrafts(prev=> ({ ...prev, [rk]: { id: draft.id, kind: e.target.value as CampaignMapping['kind'] } }))}
                                 className={UI.miniField}
                               >
                                 <option value="product">Product</option>
@@ -4148,69 +4495,36 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                               <input
                                 value={draft.id||''}
                                 onChange={(e)=> setManualDrafts(prev=> ({ ...prev, [rk]: { ...(prev[rk]||{ kind: draft.kind }), id: e.target.value.replace(/[^0-9]/g,'') } }))}
+                                aria-label="Mapping ID"
                                 placeholder="ID"
                                 className={`${UI.miniField} w-24`}
                               />
                               <button
-                                onClick={async()=>{
-                                  const next = { kind: (manualDrafts[rk]?.kind || draft.kind) as ('product'|'collection'), id: (manualDrafts[rk]?.id || draft.id || '').trim(), store }
-                                  setManualIds(prev=> ({ ...prev, [rk]: next }))
-                                  // Fetch now for this row respecting current range
-                                  try{
-                                    // Persist mapping server-side
-                                    try{ await campaignMappingUpsert({ campaign_key: String(rk), kind: next.kind, id: next.id, store }) }catch{}
-                                    const { start, end } = computeRange(datePreset)
-                                    if(next.kind==='product'){
-                                      if(profitMode){
-                                        try{ const pb = await shopifyProductsBrief({ ids: [next.id], store, fresh_inventory: true }); setProductBriefs(prev=> ({ ...prev, ...(((pb as any)?.data)||{}) })) }catch{}
-                                        return
-                                      }
-                                      // ensure product brief is loaded for inventory/zero-variants columns
-                                      try{ const pb = await shopifyProductsBrief({ ids: [next.id], store, fresh_inventory: true }); setProductBriefs(prev=> ({ ...prev, ...(((pb as any)?.data)||{}) })) }catch{}
-                                      const oc = await shopifyOrdersCountByTitle({ names: [next.id], start, end, include_closed: true })
-                                      const count = ((oc as any)?.data||{})[next.id] ?? 0
-                                      setManualCounts(prev=> ({ ...prev, [String(rk)]: count }))
-                                    }else{
-                                      if(profitMode) return
-                                      const oc = await shopifyOrdersCountByCollection({ collection_id: next.id, start, end, store, include_closed: true, aggregate: 'sum_product_orders' })
-                                      const count = Number(((oc as any)?.data||{})?.count ?? 0)
-                                      setManualCounts(prev=> ({ ...prev, [String(rk)]: count }))
-                                      // Preload campaign-attributed product counts separately from total sales.
-                                      await loadCollectionChildren(rk, next.id, next.store)
-                                    }
-                                  }catch{
-                                    setManualCounts(prev=> ({ ...prev, [String(rk)]: 0 }))
-                                  }
+                                disabled={!!mappingSaving[rk] || !/^\d+$/.test(draft.id || '')}
+                                onClick={()=>{
+                                  const rowStore = manualIds[rk]?.store || (c as any)._store || store
+                                  void changeMapping(rk, rowStore, { kind: draft.kind, id: draft.id.trim(), store: rowStore })
                                 }}
-                                className={UI.miniBtn}
-                              >Save</button>
-                              {!profitMode && (manualIds as any)[rk] && (manualIds as any)[rk]?.kind==='collection' && (manualIds as any)[rk]?.id && (
+                                className="px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-xs disabled:opacity-50"
+                              >{mappingSaving[rk] ? 'Saving…' : 'Save'}</button>
+                              {!profitMode && confSelf?.kind === 'collection' && (
                                 <button
-                                  onClick={async()=>{
-                                    const open = !expanded[String(rk)]
-                                    setExpanded(prev=> ({ ...prev, [String(rk)]: open }))
-                                    if(open){
-                                      const collId = String(((manualIds as any)[rk]||{}).id||'')
-                                      if(collId) await loadCollectionChildren(rk, collId, manualIds[String(rk)]?.store || (c as any)._store || store)
-                                    }
-                                  }}
-                                  className={`${UI.miniBtn} text-blue-600`}
-                                >{expanded[String(rk)]? 'Hide products' : 'Show products'}</button>
-                              )}
-                              {(manualIds as any)[rk] && (
-                                <button
+                                  aria-expanded={!!expanded[rk]}
                                   onClick={()=>{
-                                    setManualIds(prev=>{ const m={...prev}; delete (m as any)[rk]; try{ localStorage.setItem('ptos_campaign_ids', JSON.stringify(m)) }catch{}; return m })
-                                    setManualDrafts(prev=>{ const m={...prev}; delete (m as any)[rk]; return m })
-                                    setManualCounts(prev=>{ const m={...prev}; delete (m as any)[String(rk)]; return m })
-                                  setExpanded(prev=>{ const m={...prev}; delete (m as any)[String(rk)]; return m })
-                                  collectionRequestIds.current[String(rk)] = (collectionRequestIds.current[String(rk)] || 0) + 1
-                                  setCollectionOrders(prev=>{ const m={...prev}; delete m[String(rk)]; return m })
-                                  setChildrenError(prev=>{ const m={...prev}; delete m[String(rk)]; return m })
+                                    setExpanded(prev=> ({ ...prev, [rk]: !expanded[rk] }))
+                                    if(!expanded[rk]) void loadCollectionChildren(rk, confSelf.id, confSelf.store || (c as any)._store || store)
                                   }}
-                                  className={`${UI.miniBtn} text-rose-600`}
+                                  className="px-2 py-0.5 rounded bg-blue-100 hover:bg-blue-200 text-blue-700 text-xs"
+                                >{expanded[rk] ? 'Hide attribution' : 'View attribution'}</button>
+                              )}
+                              {confSelf && (
+                                <button
+                                  disabled={!!mappingSaving[rk]}
+                                  onClick={()=> void changeMapping(rk, confSelf.store || (c as any)._store || store, null)}
+                                  className="px-2 py-0.5 rounded bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs disabled:opacity-50"
                                 >Clear</button>
                               )}
+                              {mappingErrors[rk] && <span role="alert" className="w-full text-xs text-rose-700">{mappingErrors[rk]}</span>}
                             </>
                           )
                         })()}
@@ -4304,9 +4618,9 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                           <span className="inline-flex items-center rounded-md bg-emerald-100 px-2 py-0.5 text-[13px] font-bold tabular-nums text-emerald-800 ring-1 ring-inset ring-emerald-600/20">{paidOrdersSelf} paid</span>
                         )
                       ) : orders==null ? (
-                        hydratingOrders ? <span className="inline-block h-3 w-8 bg-emerald-50 rounded animate-pulse" /> : <span className="text-slate-400">—</span>
+                        hydratingOrders ? <span aria-label="Loading orders" className="inline-block h-3 w-8 bg-emerald-50 rounded animate-pulse" /> : <span className="text-slate-500">{confSelf?.kind === 'collection' ? 'Unavailable' : '—'}</span>
                       ) : (
-                        <span className="inline-flex items-center rounded-md bg-emerald-100 px-2 py-0.5 text-[13px] font-bold tabular-nums text-emerald-800 ring-1 ring-inset ring-emerald-600/20">{orders}</span>
+                        <span className="inline-flex items-center rounded-md bg-emerald-100 px-2 py-0.5 text-[13px] font-bold tabular-nums text-emerald-800 ring-1 ring-inset ring-emerald-600/20">{orders}{confSelf?.kind === 'collection' ? ' tracked' : ''}</span>
                       )}
                     </td>
                     <td className="px-2 py-2 text-right tabular-nums font-semibold text-slate-800">
@@ -4358,6 +4672,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                         {!embedded && <td className="px-2 py-2 text-right">
                           {isChild ? <span className="text-slate-300">—</span> : renderPurchaseOrdersCell(pidSelf || null)}
                         </td>}
+                        {!embedded && <td className="px-2 py-2"><ProductTagsCell productId={pidSelf || null} tags={briefSelf?.tags} loading={hydratingBrief}
+                          resolveProduct={resolveProductControlTarget} onUpdated={applyProductTags} /></td>}
                         <td className="w-[140px] px-2 py-2">
                           {renderLifeDays([c])}
                         </td>
@@ -4369,7 +4685,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                         <>
                           <button
                             title="Calculate profit"
-                            disabled={!!profitLoading[pidSelf]}
+                            disabled={!!profitLoading[pidSelf] || !canCalculateProfitCost(pidSelf)}
                             onClick={()=> calculateGroupProfit(pidSelf, Number(c.spend||0))}
                             className={`${UI.icon} text-emerald-600 ${profitLoading[pidSelf] ? 'animate-pulse' : ''}`}
                           ><Calculator className="w-3.5 h-3.5"/></button>
@@ -4392,26 +4708,32 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                       {!profitMode && !isChild && <button
                         title="Performance"
                         onClick={async()=>{
-                          const cid = String(c.campaign_id||'')
+                          const cid = String(c.campaign_id || '')
+                          if(!cid) return
+                          const requestId = ++perfRequestId.current
+                          const rowStore = confSelf?.store || (c as any)._store || store
+                          const collection = confSelf?.kind === 'collection'
+                          setPerfCampaign({ id: cid, name: c.name || '', collection })
                           setPerfOpen(true)
                           setPerfLoading(true)
+                          setPerfMetrics([])
                           setPerfOrders([])
+                          setPerfError('')
                           try{
-                            if(!cid) return
-                            setPerfCampaign({ id: cid, name: c.name||'' })
-                            const res = await fetchCampaignPerformance(cid, 6, reportingTzRef.current || browserTz)
-                            const days = (((res as any)?.data||{}).days)||[]
+                            const metaScope = collectionMetaScope(cid)
+                            const result = await fetchCampaignPerformance(cid, 6, metaScope.reportingTimeZone, (c as any)._store || rowStore)
+                            if(requestId !== perfRequestId.current) return
+                            if(result.error) throw new Error(result.error)
+                            const days = result.data.days
                             setPerfMetrics(days)
-                            const rk = (c.campaign_id || c.name || '') as any
-                            const conf = (manualIds as any)[rk]
-                            const extractedPid = extractNumericId((c.name||'').trim())
-                            const useProduct = conf? (conf.kind==='product') : !!extractedPid
-                            const prodId = useProduct? (conf? conf.id : extractedPid) : undefined
-                            const collId = (!useProduct && conf && conf.kind==='collection')? conf.id : undefined
-                            const ordersPerDay = await loadPerformanceOrdersByDay(days, { productId: prodId, collectionId: collId, rowStore: (c as any)._store || store })
-                            setPerfOrders(ordersPerDay)
+                            const ordersPerDay = await loadPerformanceOrdersByDay(days, {
+                              campaignId: cid, collectionId: collection ? confSelf.id : undefined, productId: pidSelf, rowStore, ...metaScope,
+                            })
+                            if(requestId === perfRequestId.current) setPerfOrders(ordersPerDay)
+                          }catch(e:any){
+                            if(requestId === perfRequestId.current) setPerfError(e?.message || 'Performance is unavailable')
                           }finally{
-                            setPerfLoading(false)
+                            if(requestId === perfRequestId.current) setPerfLoading(false)
                           }
                         }}
                         className={`${UI.icon} text-blue-600`}
@@ -4461,16 +4783,28 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                     const coolingDown = retryAt > Date.now()
                     if(showAdsets){
                       const adsets = adsetsByCampaign[cid]||[]
+                      const collectionMapped = conf?.kind === 'collection'
+                      const detail = collectionOrders[cid]
+                      const buckets: Record<string, AdsetOrdersInfo> | undefined = collectionMapped
+                        ? detail?.orders.reduce<Record<string, AdsetOrdersInfo>>((out, order)=>{
+                            const group = order.adset_id || '__campaign__'
+                            const bucket = (out[group] ||= { count: 0, orders: [] })
+                            bucket.count += 1
+                            bucket.orders.push(order)
+                            return out
+                          }, {})
+                        : adsetOrdersByCampaign[cid]
+                      const orderDetailsLoading = collectionMapped ? childrenLoading[cid] : adsetOrdersLoading[cid]
                       return (
                         <tr className="border-b last:border-b-0">
                           <td className="px-2 py-2 bg-slate-50" colSpan={colSpan}>
                             <div className="mb-2 flex items-center justify-between gap-3 text-xs">
-                              <span className="font-semibold text-slate-700">Ad sets and UTM orders</span>
-                              <button disabled={coolingDown || loadingAdsets || !!adsetOrdersLoading[cid]} onClick={() => void loadCampaignDetails(c, String(rk), true)} className="rounded border bg-white px-2 py-1 font-semibold text-blue-700 disabled:opacity-50">{coolingDown ? `Retry after ${new Date(retryAt).toLocaleTimeString()}` : adsetsError[cid] || adsetOrdersError[cid] ? 'Retry' : 'Refresh details'}</button>
+                              <span className="font-semibold text-slate-700">Ad sets, creatives and UTM orders</span>
+                              <button disabled={coolingDown || loadingAdsets || !!orderDetailsLoading || !!adsetAdsLoading[cid]} onClick={() => { void loadCampaignDetails(c, String(rk), true); if(collectionMapped) void loadCollectionChildren(cid, conf.id, conf.store || (c as any)._store || store) }} className="rounded border bg-white px-2 py-1 font-semibold text-blue-700 disabled:opacity-50">{coolingDown ? `Retry after ${new Date(retryAt).toLocaleTimeString()}` : adsetsError[cid] || adsetAdsError[cid] || (collectionMapped ? childrenError[cid] : adsetOrdersError[cid]) ? 'Retry' : 'Refresh details'}</button>
                             </div>
                             {adsetsError[cid] && <p role="alert" className="mb-2 text-xs text-amber-700">Could not load all ad-set data. {adsetsError[cid]}</p>}
-                            {adsetOrdersError[cid] && <p role="alert" className="mb-2 text-xs text-amber-700">Could not load UTM orders. {adsetOrdersError[cid]}</p>}
-                            {adsetOrdersLoading[cid] && <p role="status" className="mb-2 text-xs text-slate-500">Loading Shopify UTM orders…</p>}
+                            {!collectionMapped && adsetOrdersError[cid] && <p role="alert" className="mb-2 text-xs text-amber-700">Could not load UTM orders. {adsetOrdersError[cid]}</p>}
+                            {orderDetailsLoading && <p role="status" className="mb-2 text-xs text-slate-500">{collectionMapped ? 'Loading tracked collection orders…' : 'Loading Shopify UTM orders…'}</p>}
                             {loadingAdsets ? (
                               <div className="text-xs text-slate-500">Loading ad sets…</div>
                             ) : (
@@ -4482,8 +4816,8 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                     <div className="text-right">Meta Purch.</div>
                                     <div className="text-right">Meta CPP</div>
                                     <div className="text-right">CTR</div>
-                                    <div className="text-right">UTM Orders</div>
-                                    <div className="text-right">UTM tCPP</div>
+                                    <div className="text-right">{collectionMapped ? 'Tracked orders' : 'UTM Orders'}</div>
+                                    <div className="text-right">{collectionMapped ? 'Tracked CPP' : 'UTM tCPP'}</div>
                                     <div className="text-right">Status</div>
                                   </div>
                                   {adsets.map(a=>{
@@ -4491,17 +4825,45 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                     const aactive = ast==='ACTIVE'
                                     const acolor = aactive? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20' : 'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-500/15'
                                     const aid = String(a.adset_id||'')
-                                    const ordersInfo = !adsetOrdersError[cid] ? ((adsetOrdersByCampaign[cid]||{})[aid]) : undefined
+                                    const ordersInfo = collectionMapped ? buckets?.[aid] ?? (buckets ? { count: 0, orders: [] } : undefined) : !adsetOrdersError[cid] ? buckets?.[aid] : undefined
                                     const ordersLoaded = !!ordersInfo
                                     const utmOrders = Number(ordersInfo?.count || 0)
                                     const utmTrueCpp = a.insights_error ? null : adsetUtmTrueCpp(Number(a.spend || 0), ordersInfo)
                                     const hasOrders = !!ordersInfo && (ordersInfo.count||0)>0
+                                    const adsetAdsLoaded = Object.prototype.hasOwnProperty.call(adsetAdsByCampaign, cid)
+                                    const adsetAds = (adsetAdsByCampaign[cid] || {})[aid] || []
+                                    const rowStoreForAds = (c as any)._store || conf?.store || store
+                                    const rowAdAccountForAds = String((c as any)._adAccount || '') || undefined
                                     return (
                                       <Fragment key={aid||a.name}>
                                       <div className="grid grid-cols-10 gap-2 px-2 py-1 border-t items-center">
                                         <div className="col-span-3 whitespace-nowrap overflow-hidden text-ellipsis flex items-center gap-2">
-                                          <span>{a.name||'-'}</span>
-                                          {adsetOrdersLoading[cid]? (
+                                          <span className="truncate" title={a.name||'-'}>{a.name||'-'}</span>
+                                          {aid && (
+                                            <button
+                                              type="button"
+                                              onClick={()=> {
+                                                setAdsetAdsPopup({
+                                                  open: true,
+                                                  campaignId: cid,
+                                                  adsetId: aid,
+                                                  adsetName: a.name || aid,
+                                                  campaignName: c.name || cid,
+                                                  store: rowStoreForAds,
+                                                  adAccount: rowAdAccountForAds,
+                                                  campaignRow: c,
+                                                  rowKey: String(rk),
+                                                })
+                                                if(!adsetAdsByCampaign[cid] && !adsetAdsLoading[cid]){
+                                                  void loadCampaignDetails(c, String(rk))
+                                                }
+                                              }}
+                                              className="flex-shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 font-medium"
+                                            >
+                                              {adsetAdsLoaded ? `Show ads (${adsetAds.length})` : 'Show ads'}
+                                            </button>
+                                          )}
+                                          {orderDetailsLoading? (
                                             <span className="text-[10px] text-slate-500">loading orders…</span>
                                           ) : ordersLoaded ? (
                                             hasOrders? (
@@ -4520,7 +4882,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                         <div className="text-right">{a.insights_error ? '—' : a.purchases||0}</div>
                                         <div className="text-right">{!a.insights_error && a.cpp!=null? `$${a.cpp.toFixed(2)}` : '—'}</div>
                                         <div className="text-right">{!a.insights_error && a.ctr!=null? `${(a.ctr*1).toFixed(2)}%` : '—'}</div>
-                                        <div className="text-right">{ordersLoaded ? utmOrders : <span className="text-slate-400">{adsetOrdersLoading[cid] ? '…' : '—'}</span>}</div>
+                                        <div className="text-right">{ordersLoaded ? utmOrders : <span className="text-slate-400">{orderDetailsLoading ? '…' : '—'}</span>}</div>
                                         <div className={`text-right font-semibold ${utmTrueCpp==null ? 'text-slate-400' : utmTrueCpp < 3 ? 'text-emerald-600' : utmTrueCpp < 5 ? 'text-amber-600' : 'text-rose-600'}`}>
                                           {utmTrueCpp!=null ? `$${utmTrueCpp.toFixed(2)}` : '-'}
                                         </div>
@@ -4566,7 +4928,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                       </div>
                                       {adsetOrdersExpanded[aid] && hasOrders && (
                                         <div className="col-span-8 px-2 py-1 border-t bg-slate-50 text-slate-700">
-                                          <div className="text-[11px] text-slate-600 mb-1">Attributed Shopify orders (by UTM ad_id)</div>
+                                          <div className="text-[11px] text-slate-600 mb-1">{collectionMapped ? 'Collection orders attributed to this ad set' : 'Attributed Shopify orders (by UTM ad_id)'}</div>
                                           <div className="overflow-x-auto">
                                             <table className="min-w-full text-xs">
                                               <thead>
@@ -4602,13 +4964,13 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                                   })}
                                   {/* Campaign-level orders (matched by utm_campaign but not attributable to a specific ad set) */}
                                   {(()=>{
-                                    const campOrders = ((adsetOrdersByCampaign[cid]||{})['__campaign__'])
+                                    const campOrders = buckets?.__campaign__
                                     if(adsetOrdersError[cid] || !campOrders || (campOrders.count||0)===0) return null
                                     const campExpKey = `__camp_${cid}`
                                     return (
                                       <Fragment>
                                         <div className="px-2 py-1 border-t bg-blue-50 flex items-center gap-2 text-[11px] text-blue-700">
-                                          <span>Campaign-level UTM orders (not matched to specific ad set):</span>
+                                          <span>Campaign orders with an unknown ad set</span>
                                           <button
                                             onClick={()=> setAdsetOrdersExpanded(prev=> ({ ...prev, [campExpKey]: !prev[campExpKey] }))}
                                             className="px-1 py-0.5 rounded bg-blue-100 text-blue-700 border border-blue-200"
@@ -4664,17 +5026,20 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
                     const conf2 = (manualIds as any)[rk]
                     if(!(conf2 && conf2.kind==='collection' && expanded[String(rk)])) return null
                     const loadingChildren = !!childrenLoading[String(rk)]
+                    const summary = collectionSummaries[rk]
                     return (
                       <tr className="border-b last:border-b-0">
                         <td className="px-2 py-2 bg-slate-50" colSpan={tableColSpan}>
+                          <CollectionTrackingParameters key={conf2.id} collectionId={conf2.id} />
+                          {summary && <CollectionAttribution data={summary} detail={collectionOrders[rk]} timeZone={reportingTz || browserTz || 'Africa/Casablanca'} />}
                           {loadingChildren ? (
-                            <div className="text-xs text-slate-500">Loading collection UTM orders…</div>
+                            <div className="text-xs text-slate-500">Loading collection order details…</div>
                           ) : childrenError[rk] ? (
                             <div role="alert" className="text-xs text-amber-700 p-2">
-                              Could not load collection UTM orders. {childrenError[rk]}
+                              Could not load collection order details. {childrenError[rk]}
                               <button className="ml-2 underline" onClick={()=> void loadCollectionChildren(rk, conf2.id, conf2.store || (c as any)._store || store)}>Retry</button>
                             </div>
-                          ) : collectionOrders[rk] ? <CollectionUtmOrders data={collectionOrders[rk]} /> : null}
+                          ) : null}
                         </td>
                       </tr>
                     )
@@ -4685,7 +5050,7 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
             </tbody>
         </StickyCampaignTable>
       </main>
-      <PerformanceModal open={perfOpen} onClose={()=> setPerfOpen(false)} loading={perfLoading} campaign={perfCampaign} days={perfMetrics} orders={perfOrders} />
+      <PerformanceModal open={perfOpen} onClose={()=> { ++perfRequestId.current; setPerfOpen(false) }} loading={perfLoading} error={perfError} campaign={perfCampaign} days={perfMetrics} orders={perfOrders} />
       <AnalysisModal
         open={analysisOpen}
         onClose={()=>{ setAnalysisOpen(false); setAnalysisResult(null); setAnalysisChecks({}); setAnalysisCampaignKey(null) }}
@@ -4780,6 +5145,19 @@ export default function AdsManagementPage({ embedded = false }: { embedded?: boo
             console.error('Failed to toggle task:', err)
           }
         }}
+      />
+
+      <AdsetAdsModal
+        open={adsetAdsPopup.open}
+        ads={(adsetAdsByCampaign[adsetAdsPopup.campaignId] || {})[adsetAdsPopup.adsetId] || []}
+        loading={!!adsetAdsLoading[adsetAdsPopup.campaignId]}
+        error={adsetAdsError[adsetAdsPopup.campaignId]}
+        adsetName={adsetAdsPopup.adsetName}
+        campaignName={adsetAdsPopup.campaignName}
+        store={adsetAdsPopup.store}
+        adAccount={adsetAdsPopup.adAccount}
+        onRetry={()=> adsetAdsPopup.campaignRow && adsetAdsPopup.rowKey && void loadCampaignDetails(adsetAdsPopup.campaignRow, adsetAdsPopup.rowKey, true)}
+        onClose={()=> setAdsetAdsPopup({ open: false, campaignId: '', adsetId: '' })}
       />
 
       <LifeDayModal
@@ -5463,53 +5841,9 @@ function TimelineModal({ open, onClose, campaign, meta, loading, onAdd, adding, 
 }
 
 // Performance Modal
-function CollectionUtmOrders({ data }: { data: CollectionCampaignOrders }){
-  return (
-    <section aria-label="Collection campaign UTM orders" className="text-xs p-2 border rounded bg-white">
-      <div className="font-semibold text-slate-700">Collection products · campaign UTM orders</div>
-      <div className="text-slate-500 mt-1 mb-2">
-        {data.campaign_count} campaign UTM orders · {data.collection_count} contain collection products in the selected date range.
-        Each order counts once per product, regardless of quantity.
-      </div>
-      <div className="space-y-1">
-        {data.product_ids.map(pid=>{
-          const product = data.products[pid]
-          return (
-            <details key={pid} className="border rounded bg-slate-50">
-              <summary className="cursor-pointer px-2 py-1.5" aria-label={`Product ${pid}: ${product.count} UTM orders`}>
-                <span className="font-mono ml-1">{pid}</span>
-                <span className="ml-3 inline-flex items-center px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-semibold">Orders {product.count}</span>
-              </summary>
-              {product.count === 0 ? <div className="px-3 pb-2 text-slate-500">No orders attributed to this campaign for this product.</div> : (
-                <div className="overflow-x-auto p-2 bg-white">
-                  <table className="w-full text-left text-[11px]">
-                    <thead className="text-slate-500"><tr>
-                      <th className="px-1 py-1">Order</th><th className="px-1 py-1">Processed</th><th className="px-1 py-1">Total</th>
-                      <th className="px-1 py-1">utm_campaign</th><th className="px-1 py-1">utm_content</th><th className="px-1 py-1">utm_source</th>
-                    </tr></thead>
-                    <tbody>{product.orders.map(order=>(
-                      <tr key={String(order.order_id)} className="border-t">
-                        <td className="px-1 py-1">{order.name || order.order_id}</td>
-                        <td className="px-1 py-1">{order.processed_at ? new Date(order.processed_at).toLocaleString() : '—'}</td>
-                        <td className="px-1 py-1">{order.total_price ?? '—'} {order.currency || ''}</td>
-                        <td className="px-1 py-1">{order.utm?.utm_campaign || order.campaign_id || ''}</td>
-                        <td className="px-1 py-1">{order.utm?.utm_content || ''}</td>
-                        <td className="px-1 py-1">{order.utm?.utm_source || ''}</td>
-                      </tr>
-                    ))}</tbody>
-                  </table>
-                </div>
-              )}
-            </details>
-          )
-        })}
-        {data.product_ids.length === 0 && <div className="text-slate-500">No products in this collection.</div>}
-      </div>
-    </section>
-  )
-}
-
-function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ open:boolean, onClose:()=>void, loading:boolean, campaign:{id:string,name:string}|null, days:Array<{date:string,spend:number,purchases:number,cpp?:number|null,ctr?:number|null,add_to_cart:number}>, orders:number[] }){
+function PerformanceModal({ open, onClose, loading, error, campaign, days, orders }:{ open:boolean, onClose:()=>void, loading:boolean, error:string, campaign:{id:string,name:string,collection?:boolean}|null, days:Array<{date:string,spend:number,purchases:number,cpp?:number|null,ctr?:number|null,add_to_cart:number}>, orders:number[] }){
+  const [showOrders, setShowOrders] = useState(true)
+  const [showATC, setShowATC] = useState(true)
   if(!open) return null
   const labels = (days||[]).map(d=> d.date)
   const spend = (days||[]).map(d=> d.spend||0)
@@ -5520,8 +5854,6 @@ function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ o
     const s = Number(d.spend||0)
     return o>0? (s/o) : 0
   })
-  const [showOrders, setShowOrders] = useState(true)
-  const [showATC, setShowATC] = useState(true)
   // Totals for KPI summary
   const totalSpend = spend.reduce((a,b)=> a+b, 0)
   const totalOrders = ordersArr.reduce((a,b)=> a+b, 0)
@@ -5562,6 +5894,7 @@ function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ o
             </div>
           ) : (
             <div className="space-y-5">
+              {error && <p role="alert" className="rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">Performance data is unavailable. {error}</p>}
               {/* KPI Summary Cards */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                 <div className="rounded-xl bg-gradient-to-br from-emerald-50 to-emerald-100/50 border border-emerald-200/60 p-4">
@@ -5572,9 +5905,9 @@ function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ o
                   </div>
                 </div>
                 <div className="rounded-xl bg-gradient-to-br from-blue-50 to-blue-100/50 border border-blue-200/60 p-4">
-                  <div className="text-xs text-blue-600 font-medium mb-1">Shopify Orders</div>
-                  <div className="text-2xl font-bold text-blue-800">{totalOrders}</div>
-                  <div className="text-[10px] mt-1 text-blue-500 font-semibold">{(days||[]).length} days tracked</div>
+                  <div className="text-xs text-blue-600 font-medium mb-1">{campaign?.collection ? 'Tracked collection orders' : 'Shopify Orders'}</div>
+                  <div className="text-2xl font-bold text-blue-800">{error ? '—' : totalOrders}</div>
+                  {!error && <div className="text-[10px] mt-1 text-blue-500 font-semibold">{days.length} days tracked</div>}
                 </div>
                 <div className="rounded-xl bg-gradient-to-br from-violet-50 to-violet-100/50 border border-violet-200/60 p-4">
                   <div className="text-xs text-violet-600 font-medium mb-1">True CPP</div>
@@ -5589,7 +5922,7 @@ function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ o
                   </div>
                 </div>
               </div>
-              {/* Toggle Pills */}
+              {!error && <>
               <div className="flex items-center gap-2">
                 <button
                   onClick={()=> setShowOrders(!showOrders)}
@@ -5614,6 +5947,7 @@ function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ o
               <div className="rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
                 <PerformanceChart labels={labels} spend={spend} trueCpp={trueCpp} orders={ordersArr} addToCart={atc} showOrders={showOrders} showATC={showATC} />
               </div>
+              </>}
               {/* Day-by-day detail cards */}
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5">
                 {(days||[]).map((d,i)=> {
@@ -5628,7 +5962,7 @@ function PerformanceModal({ open, onClose, loading, campaign, days, orders }:{ o
                         <div className="flex justify-between"><span className="text-slate-500">CPP</span><span className="font-bold">{d.cpp!=null? `$${(d.cpp||0).toFixed(2)}` : '—'}</span></div>
                         <div className="flex justify-between"><span className="text-slate-500">CTR</span><span className="font-bold">{d.ctr!=null? `${(d.ctr*1).toFixed(2)}%` : '—'}</span></div>
                         <div className="flex justify-between"><span className="text-slate-500">ATC</span><span className="font-bold text-amber-700">{d.add_to_cart||0}</span></div>
-                        <div className="flex justify-between"><span className="text-slate-500">Orders</span><span className="font-bold text-blue-700">{(ordersArr[i]||0)}</span></div>
+                        <div className="flex justify-between"><span className="text-slate-500">Orders</span><span className="font-bold text-blue-700">{error ? '—' : (ordersArr[i] || 0)}</span></div>
                         <div className="flex justify-between border-t border-slate-100 pt-1 mt-1"><span className="text-slate-500 font-medium">True CPP</span><span className={`font-bold ${dayTcppColor}`}>{dayTcpp!=null? `$${dayTcpp.toFixed(2)}` : '—'}</span></div>
                       </div>
                     </div>
@@ -5695,6 +6029,7 @@ function PerformanceChart({ labels, spend, trueCpp, orders, addToCart, showOrder
   for(let i=0;i<tcppPts.length-1;i++){
     const [x0,y0] = tcppPts[i]
     const [x1,y1] = tcppPts[i+1]
+    if(!orders[i] || !orders[i+1]) continue
     const v0 = trueCpp[i]||0, v1 = trueCpp[i+1]||0
     const avg = (v0+v1)/2
     const color = cppColor(avg)
@@ -5774,7 +6109,7 @@ function PerformanceChart({ labels, spend, trueCpp, orders, addToCart, showOrder
         const dotColor = cppColor(cppVal)
         return (
           <g key={`dp${i}`}>
-            <circle cx={x} cy={yLeft(cppVal)} r={hoverIdx===i?6:4} fill={dotColor} stroke="white" strokeWidth={2.5} className="transition-all duration-150"/>
+            {orders[i] > 0 && <circle cx={x} cy={yLeft(cppVal)} r={hoverIdx===i?6:4} fill={dotColor} stroke="white" strokeWidth={2.5} className="transition-all duration-150"/>}
             {showOrders && <circle cx={x} cy={yRight(orders[i]||0)} r={hoverIdx===i?4:2.5} fill="#3b82f6" stroke="white" strokeWidth={1.5} opacity={0.7} className="transition-all duration-150"/>}
             {showATC && <circle cx={x} cy={yRight(addToCart[i]||0)} r={hoverIdx===i?4:2.5} fill="#f59e0b" stroke="white" strokeWidth={1.5} opacity={0.7} className="transition-all duration-150"/>}
           </g>

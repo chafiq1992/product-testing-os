@@ -2060,7 +2060,7 @@ def count_orders_total_created(created_min_date: str, created_max_date: str, *, 
     return total
 
 
-def list_product_ids_in_collection(collection_id: str, *, store: str | None = None) -> list[int]:
+def list_product_ids_in_collection(collection_id: str, *, store: str | None = None, require_complete: bool = False) -> list[int]:
     """Return product IDs for a given collection.
 
     Strategy:
@@ -2073,12 +2073,14 @@ def list_product_ids_in_collection(collection_id: str, *, store: str | None = No
     try:
         gid = f"gid://shopify/Collection/{collection_id}"
         cursor = None
+        seen_cursors = set()
         while True:
             q = (
                 "query($id:ID!,$cursor:String){ collection(id:$id){ products(first:250, after:$cursor){ pageInfo{hasNextPage,endCursor} nodes{ id } } } }"
             )
             data = _gql_store(store, q, {"id": gid, "cursor": cursor})
-            nodes = (((data or {}).get("collection") or {}).get("products") or {}).get("nodes") or []
+            connection = data["collection"]["products"]
+            nodes = connection["nodes"]
             for n in nodes:
                 try:
                     gid_prod = (n or {}).get("id") or ""
@@ -2087,14 +2089,16 @@ def list_product_ids_in_collection(collection_id: str, *, store: str | None = No
                         out_ids.add(int(num))
                 except Exception:
                     continue
-            pi = (((data or {}).get("collection") or {}).get("products") or {}).get("pageInfo") or {}
-            if not bool(pi.get("hasNextPage")):
-                break
-            cursor = (((data or {}).get("collection") or {}).get("products") or {}).get("pageInfo", {}).get("endCursor")
-            if not cursor:
-                break
+            pi = connection["pageInfo"]
+            if not pi["hasNextPage"]:
+                return sorted(out_ids)
+            cursor = pi.get("endCursor")
+            if not cursor or cursor in seen_cursors:
+                raise ValueError("Incomplete collection product pagination")
+            seen_cursors.add(cursor)
     except Exception:
-        pass
+        if require_complete:
+            out_ids.clear()
     # 2) REST products.json fallback
     try:
         since_id = None
@@ -2102,7 +2106,7 @@ def list_product_ids_in_collection(collection_id: str, *, store: str | None = No
         while True:
             qs = f"limit={limit}&fields=id" + (f"&since_id={since_id}" if since_id else "")
             data = _rest_get_store(store, f"/products.json?collection_id={collection_id}&{qs}")
-            products = (data or {}).get("products") or []
+            products = data["products"]
             for p in products:
                 try:
                     pid = int((p or {}).get("id"))
@@ -2110,15 +2114,15 @@ def list_product_ids_in_collection(collection_id: str, *, store: str | None = No
                 except Exception:
                     continue
             if len(products) < limit:
-                break
-            try:
-                since_id = (products[-1] or {}).get("id")
-                if not since_id:
-                    break
-            except Exception:
-                break
-    except Exception:
-        pass
+                return sorted(out_ids)
+            next_id = int(products[-1]["id"])
+            if next_id <= (since_id or 0):
+                raise ValueError("Incomplete collection product pagination")
+            since_id = next_id
+    except Exception as exc:
+        if require_complete:
+            # The collects endpoint cannot establish membership for smart collections.
+            raise RuntimeError("Shopify collection products are unavailable") from exc
     # 3) REST collects.json fallback (custom collections only)
     try:
         since_id = None
@@ -3623,6 +3627,7 @@ def _get_products_brief_graphql(numeric_product_ids: list[str], *, store: str | 
       nodes(ids: $ids) {
         ... on Product {
           id
+          tags
           featuredImage { url }
           options { name values }
           variants(first: 250) {
@@ -3651,6 +3656,8 @@ def _get_products_brief_graphql(numeric_product_ids: list[str], *, store: str | 
             continue
         summary = _inventory_summary_from_graphql_product(node or {})
         out[str(pid)] = {
+            "tags": node.get("tags") or [],
+            "store": _canonical_store_label(store),
             "image": summary.get("image"),
             "total_available": int(summary.get("total_available") or 0),
             "zero_variants": int(summary.get("zero_variants") or 0),

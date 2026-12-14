@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, Form, File, Request, BackgroundTasks
+from fastapi import FastAPI, UploadFile, Form, File, Request, BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
@@ -41,7 +41,9 @@ from app.integrations.shopify_client import _build_page_body_html
 from app.integrations.shopify_client import count_orders_total_processed, count_orders_total_created
 from app.integrations.shopify_client import list_orders_with_utms_processed, list_orders_with_utms_processed_multi
 from app.integrations.shopify_client import get_order_product_ids
-from app.ads_attribution import collection_order_breakdown
+from app.ads_attribution import collection_report_bounds, collection_source_report, collection_product_breakdown
+from app.integrations.collection_orders import collection_report_zone, list_collection_source_orders
+from app.integrations.meta_client import campaign_source_ids
 from app.integrations.shopify_client import list_orders_open_unfulfilled, cycle_tag, set_cod_tag, has_cod_tag
 from app.integrations.meta_client import create_campaign_with_ads
 from app.integrations.meta_client import list_saved_audiences
@@ -52,7 +54,7 @@ from app.meta_connection import router as _meta_connection_router, reporting_tok
 from app.tenant_context import current_workspace
 from app.integrations.meta_client import list_ads_for_adsets, list_ads_with_tracking_for_adsets, meta_tracking_signature_matches
 from app.integrations.meta_client import list_campaign_adsets
-from app.integrations.meta_client import list_campaign_ads_by_adset, meta_cache_identity, MetaRateLimitError
+from app.integrations.meta_client import list_campaign_ads_by_adset, list_campaign_ads_media, get_ad_media_playback, meta_cache_identity, MetaRateLimitError
 from app.integrations.meta_client import create_draft_image_campaign
 from app.integrations.meta_client import create_draft_carousel_campaign
 from app.integrations.meta_client import get_campaign_ad_creatives
@@ -123,6 +125,14 @@ app = FastAPI(
     redoc_url="/redoc" if _DOCS else None,
     openapi_url="/openapi.json" if _DOCS else None,
 )
+
+# Private ChatGPT Ads Manager connector (explicit opt-in configuration).
+from app.ads_connector.auth import router as _ads_connector_auth_router
+from app.ads_connector.routes import router as _ads_connector_router
+app.include_router(_ads_connector_auth_router)
+app.include_router(_ads_connector_router)
+from app.ads_connector.integration import register_self_verified_paths as _register_ads_connector_paths
+_register_ads_connector_paths()
 app.add_middleware(_auth_gate.AuthGateMiddleware)
 app.include_router(_auth_gate.router)
 from app.operator_users import router as _operator_users_router  # noqa: E402
@@ -181,6 +191,10 @@ app.include_router(_chat.router)
 from app.social_agent.routes import router as _social_agent_router  # noqa: E402
 app.include_router(_social_agent_router)
 
+# Autonomous Shopify -> Facebook Marketplace Agent bridged through Chattbase.
+from app.marketplace_agent.routes import router as _marketplace_agent_router  # noqa: E402
+app.include_router(_marketplace_agent_router)
+
 # Governed paid-ad launcher: Shopify + OpenAI Agents SDK + Meta Marketing API.
 from app.ad_launcher.routes import router as _ad_launcher_router  # noqa: E402
 app.include_router(_ad_launcher_router)
@@ -191,8 +205,17 @@ from app.purchase_orders import router as _purchase_orders_router  # noqa: E402
 from app.owner_analyzer import router as _owner_analyzer_router  # noqa: E402
 app.include_router(_purchase_orders_router)
 app.include_router(_owner_analyzer_router)
+from app.product_controls import router as _product_controls_router  # noqa: E402
+app.include_router(_product_controls_router)
+from app.confirmation_tools import router as _confirmation_tools_router  # noqa: E402
+app.include_router(_confirmation_tools_router)
 from app.product_owners import router as _product_owners_router  # noqa: E402
 app.include_router(_product_owners_router)
+from app.product_costs import router as _product_costs_router  # noqa: E402
+app.include_router(_product_costs_router)
+from app import product_costs as _product_costs  # noqa: E402
+from app.product_delivery_issues import router as _product_delivery_issues_router  # noqa: E402
+app.include_router(_product_delivery_issues_router)
 # Background poller keeps the incident log up to date even when nobody is
 # watching the dashboard, so issues that occurred while the admin was away
 # are still visible (with first/last-seen timestamps) when they return.
@@ -357,6 +380,7 @@ def _invalidate_caches_for_status_change():
                 if any(prefix in k for prefix in (
                     "meta_campaigns",
                     "meta_campaign_adsets",
+                    "meta_campaign_adset_ads",
                     "ads_mgmt_bundle",
                     "meta_campaign_adset_orders",
                 ))
@@ -1935,6 +1959,8 @@ def _ads_refresh_hydrate_sync(store_list: list[str | None], product_ids: list[st
                         "zero_variants": data.get("zero_variants"),
                         "zero_sizes": data.get("zero_sizes"),
                         "price": data.get("price"),
+                        "tags": data.get("tags") or [],
+                        "store": data.get("store") or st,
                     })
 
     if "orders" in include:
@@ -2282,7 +2308,7 @@ async def api_upsert_campaign_mapping(req: CampaignMappingUpsertRequest):
             return {"error": "missing_fields"}
         if kind not in ("product", "collection"):
             return {"error": "invalid_kind"}
-        out = db.upsert_campaign_mapping(req.store, key, kind, target_id)
+        out = db.upsert_campaign_mapping(_canonical_store_label(req.store), key, kind, target_id)
         return {"data": out}
     except Exception as e:
         return {"error": str(e)}
@@ -2291,10 +2317,19 @@ async def api_upsert_campaign_mapping(req: CampaignMappingUpsertRequest):
 @app.get("/api/campaign_mappings")
 async def api_list_campaign_mappings(store: str | None = None):
     try:
-        items = db.list_campaign_mappings(store)
+        items = db.list_campaign_mappings(_canonical_store_label(store))
         return {"data": items}
     except Exception as e:
         return {"error": str(e), "data": {}}
+
+
+@app.delete("/api/campaign_mappings")
+async def api_clear_campaign_mapping(campaign_key: str, store: str | None = None):
+    key = campaign_key.strip()
+    if not key:
+        return {"error": "missing_campaign_key"}
+    deleted = await run_in_threadpool(db.delete_campaign_mapping, _canonical_store_label(store), key)
+    return {"data": {"deleted": deleted}}
 
 
 # -------- Campaign Meta (supplier fields + timeline, stored in AppSetting) --------
@@ -2518,9 +2553,11 @@ async def _ads_management_bundle_impl(
             return await _ads_management_bundle_compute(acct, date_preset, start, end, store, profit_only=bool(profit_only))
 
         with meta_access_token_scope(reporting_token(store, acct)):
-            result = await _cached(bundle_key, 25, _compute_bundle)
-        result["ad_account"] = ad_account_info
-        return {"data": result}
+            result, mappings = await asyncio.gather(
+                _cached(bundle_key, 25, _compute_bundle),
+                run_in_threadpool(db.list_campaign_mappings, _canonical_store_label(store)),
+            )
+        return {"data": {**result, "mappings": mappings, "ad_account": ad_account_info}}
     except Exception as e:
         return {"error": str(e), "data": {}}
 
@@ -2549,12 +2586,6 @@ async def _ads_management_bundle_compute(acct, date_preset, start, end, store, p
         except asyncio.TimeoutError as exc:
             raise RuntimeError("Meta campaign request timed out") from exc
 
-    async def _fetch_mappings():
-        try:
-            return db.list_campaign_mappings(store)
-        except Exception:
-            return {}
-
     async def _fetch_meta():
         try:
             # The table only needs list-view fields and task badge counts. Large
@@ -2572,16 +2603,14 @@ async def _ads_management_bundle_compute(acct, date_preset, start, end, store, p
         except Exception:
             return {"phases": {"testing": [], "action1": [], "micro_scaling": [], "macro_scaling": []}}
 
-    campaigns_result, mappings, campaign_meta, pl_instructions = await asyncio.gather(
+    campaigns_result, campaign_meta, pl_instructions = await asyncio.gather(
         _fetch_campaigns(),
-        _fetch_mappings(),
         _fetch_meta(),
         _fetch_product_life_instructions() if not profit_only else asyncio.sleep(0, result={}),
     )
 
     return {
         "campaigns": campaigns_result or [],
-        "mappings": mappings or {},
         "campaign_meta": campaign_meta or {},
         "product_life_instructions": pl_instructions or {},
     }
@@ -3665,7 +3694,12 @@ async def api_upsert_profit_costs(req: ProfitCostsUpsertRequest):
             patch["product_cost"] = float(req.product_cost)
         if req.service_delivery_cost is not None:
             patch["service_delivery_cost"] = float(req.service_delivery_cost)
-        data = db.set_profit_costs(req.store, pid, patch)
+        cost_store = _product_costs.profit_store(req.store)
+        if req.product_cost is not None and cost_store in _product_costs.STORES:
+            # Explicit Profit Mode edits now write the same inventory cost as
+            # the cost-entry tool. Never change vendor or existing service fees.
+            await run_in_threadpool(_product_costs.save_cost, cost_store, pid, req.product_cost, False)
+        data = db.set_profit_costs(cost_store if cost_store in _product_costs.STORES else req.store, pid, patch)
         return {"data": data}
     except Exception as e:
         return {"error": str(e)}
@@ -3777,6 +3811,7 @@ def _compute_profit_card_snapshot_sync(*, store: str | None, product_id: str, st
             costs = {}
     except Exception:
         costs = {}
+    costs = _product_costs.get_profit_costs(store, pid, costs)
     product_cost = float(costs.get("product_cost") or 0)
     service_delivery_cost = float(costs.get("service_delivery_cost") or 0)
 
@@ -3866,6 +3901,7 @@ async def api_create_profit_card(req: ProfitCardCreateRequest):
             return await run_in_threadpool(_compute_profit_card_snapshot_sync, store=req.store, product_id=pid, start=s_date, end=e_date)
 
         snap = await _cached(key, 10, _compute)
+        snap = await run_in_threadpool(_product_costs.refresh_profit_snapshot, req.store, snap)
         now = datetime.utcnow().isoformat() + "Z"
         data = {"id": card_id, **(snap or {}), "created_at": now, "updated_at": now}
         saved = db.upsert_profit_card(req.store, card_id, data)
@@ -3892,6 +3928,7 @@ async def api_refresh_profit_card(card_id: str, store: str | None = None):
             return await run_in_threadpool(_compute_profit_card_snapshot_sync, store=store, product_id=pid, start=s_date, end=e_date)
 
         snap = await _cached(key, 10, _compute)
+        snap = await run_in_threadpool(_product_costs.refresh_profit_snapshot, store, snap)
         merged = dict(existing or {})
         merged.update(snap or {})
         merged["updated_at"] = datetime.utcnow().isoformat() + "Z"
@@ -4008,6 +4045,8 @@ def _compute_profit_campaign_card_sync(*, store: str | None, ad_account: str | N
         except Exception:
             pass
 
+        costs = _product_costs.get_profit_costs(store, pid, costs)
+
     price_mad = float(product.get("price_mad") or 0.0)
     paid_total = float(shopify.get("paid_orders_total") or 0.0)
     # Costs are PER PAID ORDER
@@ -4059,9 +4098,13 @@ async def api_calculate_profit_campaign_card(req: ProfitCampaignCalculateRequest
                 existing = db.get_profit_campaign_card(req.store, acct, cid) or {}
                 rng = (existing or {}).get("range") or {}
                 if isinstance(rng, dict) and str(rng.get("start") or "") == s_date and str(rng.get("end") or "") == e_date:
+                    if _product_costs.profit_store(req.store) in _product_costs.STORES:
+                        existing = await run_in_threadpool(_product_costs.refresh_profit_snapshot, req.store, existing)
+                        existing = db.upsert_profit_campaign_card(req.store, acct, cid, existing)
                     return {"data": existing}
             except Exception:
-                pass
+                if _product_costs.profit_store(req.store) in _product_costs.STORES:
+                    raise
         key = _cache_key("profit_campaign_calc", {"store": req.store or None, "ad_account": acct, "campaign_id": cid, "start": s_date, "end": e_date})
 
         async def _compute():
@@ -4069,6 +4112,7 @@ async def api_calculate_profit_campaign_card(req: ProfitCampaignCalculateRequest
 
         # Cache compute results longer; Shopify order scans are expensive for large ranges.
         snap = await _cached(key, 180, _compute)
+        snap = await run_in_threadpool(_product_costs.refresh_profit_snapshot, req.store, snap)
         now = datetime.utcnow().isoformat() + "Z"
         existing = db.get_profit_campaign_card(req.store, acct, cid) or {}
         created_at = (existing or {}).get("created_at") or now
@@ -6073,6 +6117,98 @@ async def api_get_campaign_adsets(campaign_id: str, date_preset: str | None = No
         return _meta_detail_error(e, [])
 
 
+@app.get("/api/meta/campaigns/{campaign_id}/adsets/ads")
+async def api_get_campaign_adset_ads(
+    campaign_id: str,
+    store: str | None = None,
+    ad_account: str | None = None,
+    refresh: bool = False,
+):
+    """Return resolved ad creatives (images, videos, carousels, copy) grouped by adset_id."""
+    try:
+        acct = _normalize_ad_acct_id(ad_account)
+        token = reporting_token(store, acct or ad_account)
+        with meta_access_token_scope(token):
+            identity = meta_cache_identity()
+        key = _cache_key(
+            "meta_campaign_adset_ads_v1",
+            {
+                "campaign_id": campaign_id,
+                "store": store or None,
+                "connection": identity,
+                "ad_account": acct or ad_account or None,
+            },
+        )
+
+        async def _compute():
+            return await run_in_threadpool(
+                _run_with_meta_connection,
+                token,
+                list_campaign_ads_media,
+                campaign_id,
+                ad_account_id=(acct or None),
+            )
+
+        if refresh:
+            grouped = await _compute()
+            _cache_set(key, 120, grouped)
+        else:
+            grouped = await _cached(key, 120, _compute)
+        return {"data": grouped or {}}
+    except Exception as e:
+        return _meta_detail_error(e, {})
+
+
+@app.get("/api/meta/ads/{ad_id}/playback")
+async def api_get_ad_media_playback(
+    ad_id: str,
+    video_id: str | None = None,
+    page_id: str | None = None,
+    ad_format: str | None = None,
+    store: str | None = None,
+    ad_account: str | None = None,
+    refresh: bool = False,
+):
+    """Resolve fresh playable video source and official Meta ad preview iframe for one ad."""
+    try:
+        acct = _normalize_ad_acct_id(ad_account)
+        token = reporting_token(store, acct or ad_account)
+        with meta_access_token_scope(token):
+            identity = meta_cache_identity()
+        key = _cache_key(
+            "meta_ad_playback_v1",
+            {
+                "ad_id": ad_id,
+                "video_id": video_id or None,
+                "page_id": page_id or None,
+                "ad_format": (ad_format or "").upper() or None,
+                "store": store or None,
+                "connection": identity,
+                "ad_account": acct or ad_account or None,
+            },
+        )
+
+        async def _compute():
+            return await run_in_threadpool(
+                _run_with_meta_connection,
+                token,
+                get_ad_media_playback,
+                ad_id,
+                video_id=video_id,
+                page_id=page_id,
+                ad_format=ad_format,
+            )
+
+        if refresh:
+            data = await _compute()
+            _cache_set(key, 60, data)
+        else:
+            data = await _cached(key, 60, _compute)
+        return {"data": data}
+    except Exception as e:
+        return _meta_detail_error(e, None)
+
+
 @app.get("/api/meta/campaigns/{campaign_id}/adsets/orders")
 async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, store: str | None = None, stores: str | None = None, mapping_kind: str | None = None, meta_store: str | None = None, ad_account: str | None = None):
     """Attribute Shopify orders to ad sets by matching UTM parameters.
@@ -6104,7 +6240,7 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
         token = reporting_token(connection_store, ad_account)
         with meta_access_token_scope(token):
             identity = meta_cache_identity()
-        key = _cache_key("meta_campaign_adset_orders_v13", {"campaign_id": campaign_id, "start": start, "end": end, "stores": store_list or None, "meta_store": connection_store, "mapping_kind": "product", "connection": identity, "ad_account": ad_account})
+        key = _cache_key("meta_campaign_adset_orders_v14", {"campaign_id": campaign_id, "start": start, "end": end, "stores": store_list or None, "meta_store": connection_store, "mapping_kind": "product", "connection": identity, "ad_account": ad_account})
         db_cache_key = "cache:" + key
         try:
             cached = db.get_app_setting((store_list or [store or ""])[0], db_cache_key) or {}
@@ -6227,6 +6363,8 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
             for o in (orders or []):
                 try:
                     o_campaign_id = str((o or {}).get("campaign_id") or "").strip()
+                    if o_campaign_id.isascii() and o_campaign_id.isdecimal() and o_campaign_id != campaign_id_str:
+                        continue
                     o_ad_id = str((o or {}).get("ad_id") or "").strip()
                     o_adset_id_direct = str((o or {}).get("adset_id") or "").strip()
                     utm = (o or {}).get("utm") or {}
@@ -6239,7 +6377,7 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
                     # ===== STRATEGY 0: Direct adset_id from URL =====
                     # Meta auto-tagging puts adset_id in utm_medium/utm_term
                     # Our parser extracts it as order.adset_id — most reliable match
-                    if o_adset_id_direct and (not adset_ids_set or o_adset_id_direct in adset_ids_set):
+                    if o_adset_id_direct and o_adset_id_direct in adset_ids_set:
                         _add_order(o_adset_id_direct, o, o_ad_id or None)
                         attributed = True
 
@@ -6329,36 +6467,58 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
 
 
 @app.get("/api/meta/campaigns/{campaign_id}/collection/orders")
-async def api_campaign_collection_orders(campaign_id: str, collection_id: str, start: str, end: str, store: str | None = None):
-    """Break down the same UTM orders shown for product campaigns by collection product."""
+async def api_campaign_collection_orders(campaign_id: str, collection_id: str, start: str, end: str, store: str | None = None, summary_only: bool = False, meta_store: str | None = None, ad_account: str | None = None):
+    """Credit a purchase to a collection from its recorded source and campaign."""
     try:
-        if not campaign_id.isdigit() or not collection_id.isdigit():
+        if not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (campaign_id, collection_id)):
             raise ValueError("A numeric campaign ID and collection ID are required")
+        report_zone = collection_report_zone()
+        collection_report_bounds(start, end, report_timezone=report_zone)
         store = _canonical_store_label(store)
-        token = reporting_token(store)
+        connection_store = _canonical_store_label(meta_store) or store
+        token = reporting_token(connection_store, ad_account)
         with meta_access_token_scope(token):
             identity = meta_cache_identity()
-        key = _cache_key("meta_campaign_collection_orders_v3", {
-            "campaign_id": campaign_id, "collection_id": collection_id,
-            "start": start, "end": end, "store": store, "connection": identity,
-        })
-
-        async def _compute():
-            product_ids, attribution = await asyncio.gather(
-                run_in_threadpool(list_product_ids_in_collection, collection_id, store=store),
-                api_campaign_adset_orders(campaign_id, start, end, store=store),
-            )
-            if attribution.get("error"):
-                if attribution.get("error_code") == "meta_rate_limited":
-                    raise MetaRateLimitError(int(attribution.get("retry_after") or 60))
-                raise RuntimeError(attribution["error"])
-            # Include __campaign__: a valid campaign UTM need not identify an ad set.
-            orders = [order for bucket in attribution.get("data", {}).values() for order in bucket.get("orders", [])]
-            order_ids = list(dict.fromkeys(str(order["order_id"]) for order in orders if order.get("order_id")))
-            order_products = await run_in_threadpool(get_order_product_ids, order_ids, store=store) if product_ids else {}
-            return collection_order_breakdown(product_ids, orders, order_products)
-
-        data = await asyncio.wait_for(_cached(key, 60, _compute), timeout=300)
+        window = {"store": store, "start": start, "end": end}
+        orders, periods = await asyncio.gather(
+            asyncio.wait_for(_cached(_cache_key("collection_source_window", window), 60,
+                lambda: run_in_threadpool(list_collection_source_orders, start, end, store=store)), timeout=240),
+            run_in_threadpool(db.collection_mapping_periods, store, campaign_id, collection_id),
+        )
+        ad_to_adset, adsets = {}, set()
+        needs_campaign = any(not o["campaign_id"] and (o["ad_id"] or o["adset_id"]) for o in orders)
+        needs_adset = not summary_only and any(o["campaign_id"] == campaign_id and o["ad_id"] and not o["adset_id"] for o in orders)
+        if needs_campaign or needs_adset:
+            hierarchy_key = _cache_key("collection_campaign_ads", {"store": connection_store, "campaign": campaign_id, "ad_account": ad_account, "connection": identity})
+            async def load_hierarchy():
+                try:
+                    return await run_in_threadpool(_run_with_meta_connection, token, campaign_source_ids, campaign_id)
+                except MetaRateLimitError:
+                    raise
+                except Exception as exc:
+                    raise RuntimeError("Meta ad sources are unavailable for this campaign") from exc
+            try:
+                ad_to_adset, adsets = await asyncio.wait_for(_cached(hierarchy_key, 90, load_hierarchy), timeout=45)
+            except (RuntimeError, asyncio.TimeoutError):
+                if needs_campaign:
+                    raise
+                # Campaign credit is known, even if Meta cannot supply its ad set.
+        data = collection_source_report(orders, campaign_id, collection_id, periods, ad_to_adset, adsets, report_timezone=report_zone)
+        data["timezone"] = report_zone.key
+        if summary_only:
+            return {"data": {k: v for k, v in data.items() if k != "orders"}}
+        product_ids = await asyncio.wait_for(_cached(
+            _cache_key("collection_product_ids", {"store": store, "collection": collection_id}), 60,
+            lambda: run_in_threadpool(list_product_ids_in_collection, collection_id, store=store, require_complete=True),
+        ), timeout=90)
+        order_ids = [str(o["order_id"]) for o in data["orders"]]
+        order_products = {}
+        if product_ids and order_ids:
+            order_products = await asyncio.wait_for(_cached(
+                _cache_key("source_order_products", {"store": store, "orders": order_ids}), 60,
+                lambda: run_in_threadpool(get_order_product_ids, order_ids, store=store),
+            ), timeout=90)
+        data.update(collection_product_breakdown(product_ids, data["orders"], order_products))
         return {"data": data}
     except asyncio.TimeoutError:
         return {"error": "collection_utm_orders_timeout", "data": {}}
@@ -8846,7 +9006,12 @@ def _wholesale_tags_csv(vendor_name: str, vendor_id: str, *, include_customer: b
     ]
     if include_customer:
         tags.append(WHOLESALE_CUSTOMER_TAG)
-    return ", ".join([t for t in tags if t])
+    record = db.get_app_setting(WHOLESALE_STORE, _wholesale_vendor_key(vendor_id))
+    if isinstance(record, dict):
+        record = _wholesale_ensure_account_identity(record)
+        # Shopify orders allow at most 40 characters in an individual tag.
+        tags.append("ma:" + record["account_id"].replace("-", ""))
+    return ", ".join([t for t in tags if t and len(t) <= 40])
 
 def _wholesale_tags_set(tags_raw: Any) -> set[str]:
     if isinstance(tags_raw, list):
@@ -8858,11 +9023,15 @@ def _wholesale_order_matches_vendor(order_obj: dict, vendor_name: str, vendor_id
     tags = _wholesale_tags_set((order_obj or {}).get("tags"))
     if not tags:
         return False
-    vendor_name_tag = _wholesale_vendor_name_tag(vendor_name).lower()
-    vendor_id_tag = _wholesale_vendor_id_tag(vendor_id).lower()
-    has_vendor_tag = vendor_name_tag in tags or vendor_id_tag in tags
     has_wholesale_source_tag = WHOLESALE_DASHBOARD_TAG.lower() in tags or WHOLESALE_TAG.lower() in tags
-    return has_vendor_tag and has_wholesale_source_tag
+    record = db.get_app_setting(WHOLESALE_STORE, _wholesale_vendor_key(vendor_id))
+    if not has_wholesale_source_tag or not isinstance(record, dict):
+        return False
+    record = _wholesale_ensure_account_identity(record)
+    from app.customer_merchants import _owns_wholesale
+    return _owns_wholesale({**order_obj, "vendor": vendor_name}, {
+        "vendor": record, "vendor_id": vendor_id, "account_id": record["account_id"],
+    })
 
 def _wholesale_safe_float(v: Any, default: float = 0.0) -> float:
     try:
@@ -8889,17 +9058,23 @@ def _wholesale_extract_customer_snapshot(order_obj: dict) -> dict[str, Any]:
     customer = order.get("customer") or {}
     shipping = order.get("shipping_address") or {}
     billing = order.get("billing_address") or {}
+    grocery_notes = {
+        str(item.get("name")): item.get("value")
+        for item in (order.get("note_attributes") or []) if isinstance(item, dict)
+    } if "grocery" in _wholesale_tags_set(order.get("tags")) else {}
 
     customer_name = (
         shipping.get("name")
         or billing.get("name")
         or f"{customer.get('first_name', '')} {customer.get('last_name', '')}".strip()
+        or grocery_notes.get("grocery_customer_name")
         or "N/A"
     )
     customer_phone = (
         shipping.get("phone")
         or billing.get("phone")
         or customer.get("phone")
+        or grocery_notes.get("grocery_customer_phone")
         or ""
     ).strip()
     return {
@@ -9035,7 +9210,7 @@ def _hash_password(pw: str) -> str:
     return hashlib.sha256((pw or "").encode("utf-8")).hexdigest()
 
 
-WHOLESALE_STORE_TYPES = ["shoes", "clothes", "electronics", "general"]
+WHOLESALE_STORE_TYPES = ["shoes", "clothes", "electronics", "general", "grocery"]
 WHOLESALE_TITLE_DESC_PROMPTS_KEY = "wholesale_title_description_prompts"
 
 
@@ -9076,6 +9251,8 @@ class WholesaleVendorCreate(BaseModel):
     username: str
     password: str
     store_type: Optional[str] = "shoes"
+    account_type: Optional[str] = None
+    operation: str = "create"
 
 
 class WholesaleProductCreate(BaseModel):
@@ -9109,9 +9286,40 @@ class WholesaleLogin(BaseModel):
     password: str
 
 
+def _wholesale_ensure_account_identity(vendor: dict) -> dict:
+    """Backfill identity; grocery starts a fresh inbox, wholesale keeps its inbox."""
+    from uuid import uuid5, NAMESPACE_URL
+    vid = str(vendor.get("id") or vendor.get("username") or "").strip().lower()
+    if not vendor.get("account_id"):
+        seed = f"ptos:legacy-vendor:{WHOLESALE_STORE}:{vid}:{vendor.get('created_at') or ''}"
+        vendor["account_id"] = str(uuid5(NAMESPACE_URL, seed))
+    if not vendor.get("chat_id"):
+        grocery = vendor.get("account_type") == "grocery" or vendor.get("store_type") == "grocery"
+        vendor["chat_id"] = f"vendor:{vendor['account_id']}" if grocery else vid
+    return vendor
+
+
+def _wholesale_save_vendor_record(vendor: dict, *, create: bool) -> bool:
+    """Create is INSERT-only: two admin requests cannot reuse an account lifetime."""
+    key = _wholesale_vendor_key(vendor["id"])
+    if not create:
+        db.set_app_setting(WHOLESALE_STORE, key, vendor)
+        return True
+    from sqlalchemy.exc import IntegrityError
+    with db.SessionLocal() as session:
+        session.add(db.AppSetting(pk=db._mk_setting_pk(WHOLESALE_STORE, key), store=WHOLESALE_STORE,
+                                  key=key, value=json.dumps(vendor), updated_at=datetime.utcnow()))
+        try:
+            session.commit()
+            return True
+        except IntegrityError:
+            session.rollback()
+            return False
+
+
 @app.post("/api/wholesale/vendors")
 async def api_wholesale_create_vendor(req: WholesaleVendorCreate):
-    """Admin endpoint: create or update a wholesale vendor."""
+    """Admin endpoint: create a fresh account or explicitly edit an existing one."""
     try:
         name = (req.name or "").strip()
         username = (req.username or "").strip().lower()
@@ -9124,20 +9332,42 @@ async def api_wholesale_create_vendor(req: WholesaleVendorCreate):
         existing = db.get_app_setting(WHOLESALE_STORE, key) or {}
         if not isinstance(existing, dict):
             existing = {}
+        if req.operation not in {"create", "update"}:
+            return {"error": "invalid_operation"}
+        if req.operation == "create" and existing:
+            return {"error": "username_already_exists"}
+        if req.operation == "update" and not existing:
+            return {"error": "vendor_not_found"}
+        if req.operation == "create" and password == "UNCHANGED_PLACEHOLDER":
+            return {"error": "password_required"}
 
         raw_type = (req.store_type or "shoes").strip().lower()
         store_type = raw_type if raw_type in WHOLESALE_STORE_TYPES else "shoes"
+        account_type = req.account_type or existing.get("account_type") or "vendor"
+        if account_type not in {"vendor", "grocery"}:
+            return {"error": "invalid_account_type"}
+        if account_type == "grocery":
+            store_type = "grocery"
 
+        if existing:
+            _wholesale_ensure_account_identity(existing)
+        account_id = str(existing.get("account_id") or uuid4())
         vendor_data = {
+            **existing,
             "id": vendor_id,
+            "account_id": account_id,
+            "chat_id": existing.get("chat_id") or f"vendor:{account_id}",
             "name": name,
             "username": username,
             "password_hash": existing.get("password_hash", _hash_password(password)) if password == "UNCHANGED_PLACEHOLDER" else _hash_password(password),
             "store_type": store_type,
+            "account_type": account_type,
             "created_at": existing.get("created_at") or datetime.utcnow().isoformat() + "Z",
             "updated_at": datetime.utcnow().isoformat() + "Z",
         }
-        db.set_app_setting(WHOLESALE_STORE, key, vendor_data)
+        if not _wholesale_save_vendor_record(vendor_data, create=req.operation == "create"):
+            return {"error": "username_already_exists"}
+        _auth_gate.invalidate_vendor_cache(vendor_id)
         safe = {k: v for k, v in vendor_data.items() if k != "password_hash"}
         return {"data": safe}
     except Exception as e:
@@ -9193,11 +9423,12 @@ def _wholesale_chat_directory(term: str) -> list[dict]:
             if t and (t not in vid) and (t not in name.lower()):
                 continue
             out.append({
-                "id": vid,
+                "id": str(val.get("chat_id") or vid).strip().lower(),
                 "handle": str(val.get("username") or vid).strip().lower(),
                 "name": name,
                 "avatar": val.get("profile_image") or val.get("avatar") or "",
                 "kind": "vendor",
+                "catalog_vendor_id": vid,
             })
         return out
     except Exception:
@@ -9232,11 +9463,20 @@ async def api_wholesale_login(req: WholesaleLogin, request: Request, response: R
         if _hash_password(password) != stored_hash:
             return {"error": "invalid_credentials"}
 
+        if not vendor.get("account_id") or not vendor.get("chat_id"):
+            _wholesale_ensure_account_identity(vendor)
+            db.set_app_setting(WHOLESALE_STORE, key, vendor)
+
         safe = {k: v for k, v in vendor.items() if k != "password_hash"}
+        safe["account_type"] = vendor.get("account_type") or "vendor"
+        if safe["account_type"] == "grocery":
+            from app.grocery import issue_token
+            safe["grocery_token"] = issue_token(vendor)
         # The vendor API is gated on this cookie (auth_gate.py).
         _auth_gate.set_session_cookie(
             response, request, _auth_gate.VENDOR_COOKIE,
-            _auth_gate.issue_vendor_token(vendor_id, stored_hash), _auth_gate.COOKIE_MAX_AGE,
+            _auth_gate.issue_vendor_token(vendor_id, stored_hash, account_id=vendor["account_id"],
+                                          chat_id=vendor["chat_id"]), _auth_gate.COOKIE_MAX_AGE,
         )
         return {"data": safe}
     except Exception as e:
@@ -9308,7 +9548,7 @@ async def api_wholesale_set_title_description_prompts(req: WholesaleTitleDescrip
         incoming = req.prompts or {}
         for store_type in WHOLESALE_STORE_TYPES:
             val = str(incoming.get(store_type) or "").strip()
-            cleaned[store_type] = val or WHOLESALE_DEFAULT_TITLE_DESC_PROMPTS[store_type]
+            cleaned[store_type] = val or WHOLESALE_DEFAULT_TITLE_DESC_PROMPTS.get(store_type, WHOLESALE_DEFAULT_TITLE_DESC_PROMPTS["general"])
         db.set_app_setting(WHOLESALE_STORE, WHOLESALE_TITLE_DESC_PROMPTS_KEY, cleaned)
         return {"data": _wholesale_title_description_prompts(), "store_types": WHOLESALE_STORE_TYPES}
     except Exception as e:
@@ -10159,6 +10399,10 @@ async def api_wholesale_vendor_products(vendor_id: str):
         if not isinstance(vendor, dict):
             return {"error": "vendor_not_found"}
 
+        if vendor.get("account_type") == "grocery":
+            from app.grocery import _products as grocery_products
+            return {"data": await run_in_threadpool(grocery_products, vid, vendor)}
+
         vendor_name = vendor.get("name", vid)
         from app.integrations.shopify_client import list_products_by_vendor
         products = await run_in_threadpool(
@@ -10169,8 +10413,14 @@ async def api_wholesale_vendor_products(vendor_id: str):
             include_translations=False,
             request_timeout=int(os.getenv("PTOS_WHOLESALE_PRODUCTS_TIMEOUT_S", "12") or "12"),
         )
+        from app.customer_merchants import _owns_wholesale
+        vendor = _wholesale_ensure_account_identity(vendor)
+        owner = {"vendor": vendor, "vendor_id": vid, "account_id": vendor["account_id"]}
+        products = [p for p in products if _owns_wholesale(p, owner)]
         products = await run_in_threadpool(_wholesale_enrich_products_inventory, products)
         return {"data": products}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
@@ -10180,7 +10430,9 @@ _chat_catalog_cache: dict[str, tuple[float, dict]] = {}
 _CHAT_CATALOG_TTL_S = int(os.getenv("PTOS_CHAT_CATALOG_TTL_S", "300") or "300")
 
 
-def _catalog_variant_available(variant: dict) -> int:
+def _catalog_variant_available(variant: dict) -> int | float:
+    if variant.get("unit_type") == "weight":
+        return max(0, int(variant.get("stock_grams") or 0) / 1000)
     try:
         return max(0, int(
             variant.get("inventory_available")
@@ -10243,6 +10495,9 @@ def _catalog_normalize_product(p: dict) -> dict:
             "image": img_by_id.get(v.get("image_id")) or featured,
             "pcs_per_crate": pcs,
             "unit_price": unit_price,
+            "unit_type": v.get("unit_type"),
+            "price_unit": "kg" if v.get("unit_type") == "weight" else p.get("price_unit"),
+            "short_code": p.get("short_code"),
         })
 
     prices = in_stock_prices or all_prices
@@ -10252,6 +10507,9 @@ def _catalog_normalize_product(p: dict) -> dict:
         "handle": p.get("handle") or "",
         "title": p.get("title") or "",
         "description_html": p.get("body_html") or "",
+        "unit_type": p.get("unit_type"),
+        "price_unit": p.get("price_unit"),
+        "short_code": p.get("short_code"),
         "image": featured,
         "images": [im.get("src") for im in images if im.get("src")],
         "price_min": (min(prices) if prices else 0),
@@ -10273,11 +10531,15 @@ def _build_vendor_catalog_sync(vid: str) -> dict:
         return {"error": "vendor_not_found"}
     vendor_name = vendor.get("name", vid)
     from app.integrations.shopify_client import list_products_by_vendor
-    products = list_products_by_vendor(
-        vendor_name, store=WHOLESALE_STORE, limit=250, include_translations=False,
-        request_timeout=int(os.getenv("PTOS_WHOLESALE_PRODUCTS_TIMEOUT_S", "12") or "12"),
-    )
-    products = _wholesale_enrich_products_inventory(products)
+    if vendor.get("account_type") == "grocery":
+        from app.grocery import _products as grocery_products
+        products = grocery_products(vid, vendor)
+    else:
+        products = list_products_by_vendor(
+            vendor_name, store=WHOLESALE_STORE, limit=250, include_translations=False,
+            request_timeout=int(os.getenv("PTOS_WHOLESALE_PRODUCTS_TIMEOUT_S", "12") or "12"),
+        )
+        products = _wholesale_enrich_products_inventory(products)
     normalized = [_catalog_normalize_product(p) for p in (products or [])]
     in_stock = [p for p in normalized if p["available"] > 0]
     in_stock.sort(key=lambda p: p["title"].lower())
@@ -10289,6 +10551,9 @@ def _build_vendor_catalog_sync(vid: str) -> dict:
 
 
 async def _get_vendor_catalog(vid: str, force: bool = False) -> dict:
+    vendor = db.get_app_setting(WHOLESALE_STORE, _wholesale_vendor_key(vid))
+    if isinstance(vendor, dict) and vendor.get("account_type") == "grocery":
+        return await run_in_threadpool(_build_vendor_catalog_sync, vid)
     now = time.time()
     cached = _chat_catalog_cache.get(vid)
     if cached and not force and (now - cached[0]) < _CHAT_CATALOG_TTL_S:
@@ -10344,6 +10609,9 @@ async def api_wholesale_create_product(vendor_id: str, req: WholesaleProductCrea
         if not isinstance(vendor, dict):
             return {"error": "vendor_not_found"}
 
+        if vendor.get("account_type") == "grocery":
+            return {"error": "grocery_scanner_required"}
+
         vendor_name = vendor.get("name", vid)
         store_type = str(req.store_type or vendor.get("store_type") or "general").strip().lower()
         if req.store_type and store_type not in WHOLESALE_STORE_TYPES:
@@ -10359,7 +10627,13 @@ async def api_wholesale_create_product(vendor_id: str, req: WholesaleProductCrea
         desc_html = _wholesale_build_description_html(req.description, segment, season)
 
         # Tags for filtering
-        tags_list = _wholesale_unique_labels([f"vendor:{vendor_name}", *organization.get("tags", [])])
+        vendor = _wholesale_ensure_account_identity(vendor)
+        public_tags = [tag for tag in organization.get("tags", [])
+                       if not str(tag).lower().startswith(("vendor:", "vendor_id:", "merchant_account:", "ma:"))]
+        tags_list = _wholesale_unique_labels([
+            f"vendor:{vendor_name}", _wholesale_vendor_id_tag(vid),
+            "merchant_account:" + vendor["account_id"], *public_tags,
+        ])
 
         # ── Derive sizes from size_groups ──
         # Each group {from, to, qty} becomes a size like "20-25" with its own qty
@@ -10526,6 +10800,8 @@ async def api_wholesale_update_variant_inventory(vendor_id: str, product_id: str
         vendor = db.get_app_setting(WHOLESALE_STORE, key)
         if not isinstance(vendor, dict):
             return {"error": "vendor_not_found"}
+        if vendor.get("account_type") == "grocery":
+            return {"error": "grocery_scanner_required"}
         vendor_name = vendor.get("name", vendor_id_norm)
 
         from app.integrations.shopify_client import (
@@ -10585,6 +10861,8 @@ class WholesaleOrderLineItem(BaseModel):
     quantity: int = 1
 
 class WholesaleOrderCreate(BaseModel):
+    # Set only by the trusted customer adapter after a fresh owned-catalog read.
+    _portal_prices: dict[int, str] | None = PrivateAttr(default=None)
     customer_name: str  # "First Last"
     customer_phone: str
     customer_address1: Optional[str] = "NA"
@@ -10615,6 +10893,8 @@ async def api_wholesale_create_order(vendor_id: str, req: WholesaleOrderCreate):
         vendor = db.get_app_setting(WHOLESALE_STORE, key)
         if not vendor:
             return {"error": "Vendor not found"}
+        if vendor.get("account_type") == "grocery":
+            return {"error": "grocery_scanner_required"}
         vendor_name = vendor.get("name", vendor_id_norm)
 
         requested_by_variant: dict[int, int] = {}
@@ -10650,7 +10930,7 @@ async def api_wholesale_create_order(vendor_id: str, req: WholesaleOrderCreate):
         normalized_phone = _wholesale_normalize_phone(req.customer_phone)
         existing_customer: dict[str, Any] | None = None
 
-        if normalized_phone:
+        if normalized_phone and req._portal_prices is None:
             existing_customer = await run_in_threadpool(_wholesale_find_existing_customer_by_phone, req.customer_phone)
             if not existing_customer:
                 prior_orders = await run_in_threadpool(_wholesale_fetch_shopify_vendor_orders, vendor_name, vendor_id_norm)
@@ -10675,7 +10955,8 @@ async def api_wholesale_create_order(vendor_id: str, req: WholesaleOrderCreate):
         order_payload = {
             "order": {
                 "line_items": [
-                    {"variant_id": li.variant_id, "quantity": li.quantity}
+                    {"variant_id": li.variant_id, "quantity": li.quantity,
+                     **({"price": req._portal_prices[li.variant_id]} if req._portal_prices is not None else {})}
                     for li in req.line_items
                 ],
                 "customer": customer_payload,
@@ -10756,9 +11037,15 @@ async def api_wholesale_vendor_orders(vendor_id: str):
         vendor = db.get_app_setting(WHOLESALE_STORE, key)
         if not vendor:
             return {"error": "Vendor not found"}
+        if vendor.get("account_type") == "grocery":
+            from app.grocery import list_orders as grocery_handler
+            return await run_in_threadpool(grocery_handler, vendor_id_norm)
+
         vendor_name = vendor.get("name", vendor_id_norm)
 
         orders = await run_in_threadpool(_wholesale_fetch_shopify_vendor_orders, vendor_name, vendor_id_norm)
+        if vendor.get("account_type") == "grocery":
+            orders = [o for o in orders if _wholesale_vendor_id_tag(vendor_id_norm).lower() in _wholesale_tags_set(o.get("tags"))]
 
         total_orders = len(orders)
         total_units = 0
@@ -10793,7 +11080,10 @@ async def api_wholesale_vendor_orders(vendor_id: str):
             payment_key = f"wholesale_order_payment:{vendor_id_norm}:{order_id}"
             payment_data = db.get_app_setting(WHOLESALE_STORE, payment_key)
             if not isinstance(payment_data, dict):
-                payment_data = {}
+                # A confirmed grocery cash sale remains paid if its local
+                # receipt transaction was interrupted after Shopify accepted it.
+                grocery_paid = "grocery" in _wholesale_tags_set(o.get("tags")) and o.get("financial_status") == "paid"
+                payment_data = {"payment_status": "paid", "amount_paid": o.get("total_price", 0)} if grocery_paid else {}
             status_key = f"wholesale_order_status:{vendor_id_norm}:{order_id}"
             status_data = db.get_app_setting(WHOLESALE_STORE, status_key)
             if not isinstance(status_data, dict):
@@ -10845,6 +11135,8 @@ async def api_wholesale_vendor_orders(vendor_id: str):
                 "all_orders": all_orders,
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
@@ -10858,6 +11150,10 @@ async def api_wholesale_cancel_order(vendor_id: str, order_id: str, req: Wholesa
         vendor = db.get_app_setting(WHOLESALE_STORE, key)
         if not vendor:
             return {"error": "Vendor not found"}
+        if vendor.get("account_type") == "grocery":
+            from app.grocery import cancel_order as grocery_handler
+            return await run_in_threadpool(grocery_handler, vendor_id_norm, order_id, req.model_dump())
+
         vendor_name = vendor.get("name", vendor_id_norm)
 
         from app.integrations.shopify_client import _rest_get_store, _rest_post_store
@@ -10897,6 +11193,8 @@ async def api_wholesale_cancel_order(vendor_id: str, order_id: str, req: Wholesa
                 "cancel_reason": cancelled_order.get("cancel_reason") or reason,
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
@@ -10942,6 +11240,10 @@ async def api_wholesale_update_order_status(vendor_id: str, order_id: str, req: 
         vendor = db.get_app_setting(WHOLESALE_STORE, key)
         if not vendor:
             return {"error": "Vendor not found"}
+        if vendor.get("account_type") == "grocery":
+            from app.grocery import update_status as grocery_handler
+            return await run_in_threadpool(grocery_handler, vendor_id_norm, order_id, req.model_dump())
+
         vendor_name = vendor.get("name", vendor_id_norm)
 
         from app.integrations.shopify_client import _rest_get_store, _rest_put_store
@@ -10988,6 +11290,8 @@ async def api_wholesale_update_order_status(vendor_id: str, order_id: str, req: 
             pass
 
         return {"data": status_data}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
@@ -10995,6 +11299,10 @@ async def api_wholesale_update_order_status(vendor_id: str, order_id: str, req: 
 @app.get("/api/wholesale/vendors/{vendor_id}/customers")
 async def api_wholesale_vendor_customers(vendor_id: str):
     try:
+        vendor = db.get_app_setting(WHOLESALE_STORE, _wholesale_vendor_key(vendor_id.strip().lower()))
+        if isinstance(vendor, dict) and vendor.get("account_type") == "grocery":
+            from app.grocery import list_customers
+            return await run_in_threadpool(list_customers, vendor_id)
         orders_res = await api_wholesale_vendor_orders(vendor_id)
         if isinstance(orders_res, dict) and orders_res.get("error"):
             return orders_res
@@ -11056,6 +11364,8 @@ async def api_wholesale_vendor_customers(vendor_id: str):
         customers.sort(key=lambda c: (-float(c.get("total_unpaid") or 0), -int(c.get("orders_count") or 0)))
         total_unpaid = round(sum(float(c.get("total_unpaid") or 0) for c in customers), 2)
         return {"data": {"total_customers": len(customers), "total_unpaid": total_unpaid, "customers": customers}}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
@@ -11075,6 +11385,10 @@ async def api_wholesale_update_order_payment(vendor_id: str, order_id: str, req:
         if not vendor:
             return {"error": "Vendor not found"}
 
+        if vendor.get("account_type") == "grocery":
+            from app.grocery import update_payment
+            return await run_in_threadpool(update_payment, vendor_id_norm, order_id, req.model_dump())
+
         payment_key = f"wholesale_order_payment:{vendor_id_norm}:{order_id}"
         payment_data = {
             "payment_status": req.payment_status,
@@ -11084,6 +11398,8 @@ async def api_wholesale_update_order_payment(vendor_id: str, order_id: str, req:
         }
         db.set_app_setting(WHOLESALE_STORE, payment_key, payment_data)
         return {"data": payment_data}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
@@ -11519,8 +11835,21 @@ async def api_marketing_media_buyer(req: MarketingMediaBuyerRequest):
 
 from app.wholesale_batches import router as wholesale_batches_router, recover_batches
 app.include_router(wholesale_batches_router)
+from app.grocery import router as grocery_router
+app.include_router(grocery_router)
+from app.sendo_wholesale import router as sendo_wholesale_router
+app.include_router(sendo_wholesale_router)
+from app.sendo_wholesale_workspace import router as sendo_wholesale_workspace_router
+from app.sendo_wholesale_media import router as sendo_wholesale_media_router
+from app.sendo_wholesale_batches import router as sendo_wholesale_batches_router
+
+app.include_router(sendo_wholesale_workspace_router)
+app.include_router(sendo_wholesale_media_router)
+app.include_router(sendo_wholesale_batches_router)
 from app.affiliates import router as affiliates_router
 app.include_router(affiliates_router)
+from app.customer_accounts import router as customer_accounts_router
+app.include_router(customer_accounts_router)
 
 
 @app.on_event("startup")

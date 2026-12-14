@@ -197,6 +197,9 @@ def callback(code: str = "", state: str = "", error: str = ""):
     payload = _decode_state(state)
     if not payload:
         return {"error": "invalid_or_expired_state"}
+    if payload.get("purpose") == "sendo_instagram":
+        from app.social_agent.sendo_connection import finish_connection
+        return finish_connection(payload, code, error)
     store = canonical_store_label(payload.get("store"))
     origin = _return_origin(payload.get("return_origin"))
     nonce = str(payload.get("nonce") or "")
@@ -209,22 +212,8 @@ def callback(code: str = "", state: str = "", error: str = ""):
     if error or not code:
         return RedirectResponse(_return_url(origin, store, "meta_error"), status_code=302)
     try:
-        app_id, app_secret = _credentials()
         graph = f"https://graph.facebook.com/{_version()}"
-        response = requests.get(f"{graph}/oauth/access_token", params={
-            "client_id": app_id, "client_secret": app_secret,
-            "redirect_uri": _callback_url(), "code": code,
-        }, timeout=20)
-        response.raise_for_status()
-        short_token = str(response.json().get("access_token") or "")
-        if not short_token:
-            raise ValueError("Meta did not return an access token")
-        exchange = requests.get(f"{graph}/oauth/access_token", params={
-            "grant_type": "fb_exchange_token", "client_id": app_id,
-            "client_secret": app_secret, "fb_exchange_token": short_token,
-        }, timeout=20)
-        exchange.raise_for_status()
-        token_data = exchange.json()
+        token_data = exchange_code(code)
         token = str(token_data.get("access_token") or "")
         if not token:
             raise ValueError("Meta did not return a long-lived token")
@@ -244,3 +233,22 @@ def callback(code: str = "", state: str = "", error: str = ""):
         return RedirectResponse(_return_url(origin, store, "meta_connected"), status_code=302)
     except Exception:
         return RedirectResponse(_return_url(origin, store, "meta_error"), status_code=302)
+
+
+def exchange_code(code: str) -> dict:
+    app_id, app_secret = _credentials()
+    endpoint = f"https://graph.facebook.com/{_version()}/oauth/access_token"
+    response = requests.get(endpoint, params={
+        "client_id": app_id, "client_secret": app_secret,
+        "redirect_uri": _callback_url(), "code": code,
+    }, timeout=20)
+    response.raise_for_status()
+    short_token = str(response.json().get("access_token") or "")
+    if not short_token:
+        raise ValueError("Meta did not return an access token")
+    exchange = requests.get(endpoint, params={
+        "grant_type": "fb_exchange_token", "client_id": app_id,
+        "client_secret": app_secret, "fb_exchange_token": short_token,
+    }, timeout=20)
+    exchange.raise_for_status()
+    return exchange.json()

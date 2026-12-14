@@ -1,28 +1,24 @@
 "use client"
 
-import { Fragment, useEffect, useMemo, useState } from "react"
+import { Fragment, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { CheckCircle2, ChevronRight, Copy, ImageIcon, LogOut, Phone, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
-import { confirmationAgentAnalytics, confirmationLogin, confirmationListOrders, confirmationOrderAction, confirmationStats } from "@/lib/api"
+import { confirmationAgentAnalytics, confirmationLogin, confirmationOrderAction, confirmationStats } from "@/lib/api"
 import ShopifyStoreSelect from "@/components/ShopifyStoreSelect"
+import ConfirmationOrderFilters from "@/components/ConfirmationOrderFilters"
+import ConfirmationItemImages from "@/components/ConfirmationItemImages"
+import {cloneOrderFilters, defaultOrderFilters, confirmationToolsOrders, confirmationToolsViews, confirmationToolsSaveView, confirmationToolsDeleteView, confirmationToolsError, isConfirmationSessionError, isConfirmationCursorError, type ConfirmationOrder, type OrderFilters, type OrderFilterView} from '@/lib/confirmationTools'
 
-type OrderRow = {
-  id: string
-  name?: string
-  created_at?: string
-  processed_at?: string
-  total_price?: string|number
-  currency?: string
-  financial_status?: string|null
-  fulfillment_status?: string|null
-  email?: string|null
-  phone?: string|null
-  customer?: { first_name?: string|null, last_name?: string|null, email?: string|null, phone?: string|null }
-  shipping_address?: any
-  billing_address?: any
-  line_items?: Array<{ title?: string|null, variant_title?: string|null, quantity?: number|null, sku?: string|null, product_id?: string|number|null, variant_id?: string|number|null, price?: string|number|null, total_price?: string|number|null, image_url?: string|null }>
-  tags: string[]
+type OrderRow = ConfirmationOrder
+
+function dateLabel(value: string){
+  const [year, month, day] = value.split('-')
+  return day && month && year ? `${day}/${month}/${year.slice(-2)}` : value
+}
+
+function safeShopifyAdminUrl(value?: string){
+  try{const url = new URL(value || ''); return url.protocol === 'https:' && (url.hostname === 'admin.shopify.com' || url.hostname.endsWith('.myshopify.com')) ? url.href : undefined}catch{return undefined}
 }
 
 function WhatsAppIcon({ className="" }:{ className?: string }){
@@ -116,8 +112,24 @@ export default function ConfirmationPage(){
   const [loading, setLoading] = useState(false)
   const [pageInfo, setPageInfo] = useState<string|null>(null)
   const [nextPageInfo, setNextPageInfo] = useState<string|null>(null)
-  const [prevPageInfo, setPrevPageInfo] = useState<string|null>(null)
+  const [cursorHistory, setCursorHistory] = useState<Array<string|null>>([])
   const [pageIdx, setPageIdx] = useState(1)
+  const [filters, setFilters] = useState<OrderFilters>(defaultOrderFilters)
+  const [orderError, setOrderError] = useState('')
+  const [orderErrorRestart, setOrderErrorRestart] = useState(false)
+  const [assignmentConfigured, setAssignmentConfigured] = useState(true)
+  const [codRange, setCodRange] = useState<{start:string, end:string}|null>(null)
+  const [views, setViews] = useState<OrderFilterView[]>([])
+  const [viewsLoading, setViewsLoading] = useState(false)
+  const [viewMutationBusy, setViewMutationBusy] = useState(false)
+  const [viewsError, setViewsError] = useState('')
+  const [imageItem, setImageItem] = useState<{orderId:string, lineItemId:string, title?:string|null, variantTitle?:string|null}|null>(null)
+  const ordersSequence = useRef(0)
+  const viewsSequence = useRef(0)
+  const ordersAbort = useRef<AbortController|null>(null)
+  const viewsAbort = useRef<AbortController|null>(null)
+  const identity = useRef('')
+  identity.current = `${store}|${agentEmail}|${authed}`
 
   const [stats, setStats] = useState<Record<string, number>>({})
   const myConfirmed = useMemo(()=> (agentEmail ? (stats[agentEmail]||0) : 0), [stats, agentEmail])
@@ -142,60 +154,115 @@ export default function ConfirmationPage(){
   },[])
 
   async function refreshStats(){
+    const scope = identity.current
     try{
       const res = await confirmationStats({ store })
       if((res as any)?.error){ return }
-      setStats((res as any)?.data || {})
+      if(identity.current === scope) setStats((res as any)?.data || {})
     }catch{}
   }
 
   async function refreshAgentAnalytics(){
+    const scope = identity.current
     try{
       const res = await confirmationAgentAnalytics({ store })
       if((res as any)?.error){ return }
-      setAgentAnalytics((res as any)?.data || {})
+      if(identity.current === scope) setAgentAnalytics((res as any)?.data || {})
     }catch{}
   }
 
-  async function loadOrders(opts?: { page_info?: string|null, direction?: "next"|"prev"|"reset" }){
+  async function loadOrders(opts?: { page_info?: string|null, direction?: "next"|"prev"|"reset", filters?: OrderFilters }){
     const dir = opts?.direction
+    const sequence = ++ordersSequence.current
+    ordersAbort.current?.abort()
+    const controller = new AbortController()
+    ordersAbort.current = controller
     try{
       setLoading(true)
-      const res = await confirmationListOrders({ store, limit: 50, page_info: opts?.page_info ?? null })
-      if((res as any)?.error){
-        if((res as any)?.error === "unauthorized"){
-          toast.error("Session expired. Please sign in again.")
-          doLogout()
-          return
-        }
-        toast.error(String((res as any)?.error))
-        return
-      }
-      const data = (res as any)?.data || {}
-      setOrders((data.orders || []) as OrderRow[])
+      setOrderError('')
+      setOrderErrorRestart(false)
+      if(dir === 'reset') setOrders([])
+      const data = await confirmationToolsOrders(store, opts?.filters || filters, opts?.page_info ?? null, controller.signal)
+      if(sequence !== ordersSequence.current) return
+      setOrders(data.orders)
+      setAssignmentConfigured(data.assignment_configured !== false)
       setExpandedOrderId(null)
-      setNextPageInfo(data.next_page_info || null)
-      setPrevPageInfo(data.prev_page_info || null)
-      if(dir === "reset"){ setPageIdx(1) }
-      else if(dir === "next"){ setPageIdx(p=> p+1) }
-      else if(dir === "prev"){ setPageIdx(p=> Math.max(1, p-1)) }
+      setImageItem(null)
+      setNextPageInfo(data.has_more ? data.next_cursor : null)
+      setCodRange(data.cod_range || null)
+      if(dir === "reset"){ setPageIdx(1); setPageInfo(null); setCursorHistory([]) }
+      else if(dir === "next"){ setPageIdx(p=> p+1); setCursorHistory(previous => [...previous, pageInfo]); setPageInfo(opts?.page_info || null) }
+      else if(dir === "prev"){ setPageIdx(p=> Math.max(1, p-1)); setCursorHistory(previous => previous.slice(0, -1)); setPageInfo(opts?.page_info || null) }
     }catch(e:any){
-      toast.error(e?.message || "Failed to load orders")
+      if(controller.signal.aborted || sequence !== ordersSequence.current) return
+      if(isConfirmationSessionError(e)) {toast.error('Please sign in to this store again.'); doLogout(); return}
+      setOrderError(confirmationToolsError(e))
+      setOrderErrorRestart(isConfirmationCursorError(e))
     }finally{
-      setLoading(false)
+      if(sequence === ordersSequence.current) setLoading(false)
     }
+  }
+
+  async function loadViews(){
+    const sequence = ++viewsSequence.current
+    viewsAbort.current?.abort()
+    const controller = new AbortController()
+    viewsAbort.current = controller
+    setViewsLoading(true); setViewsError('')
+    try{
+      const result = await confirmationToolsViews(store, controller.signal)
+      if(sequence === viewsSequence.current) setViews(result)
+    }catch(reason){
+      if(!controller.signal.aborted && sequence === viewsSequence.current) setViewsError(confirmationToolsError(reason))
+    }finally{if(sequence === viewsSequence.current) setViewsLoading(false)}
+  }
+
+  function applyFilters(next: OrderFilters){
+    const copy = cloneOrderFilters(next)
+    setFilters(copy); setPageInfo(null); setCursorHistory([]); setNextPageInfo(null); setPageIdx(1)
+    void loadOrders({page_info:null, direction:'reset', filters:copy})
+  }
+
+  async function saveView(name: string, next: OrderFilters, id?: string): Promise<OrderFilterView|null>{
+    const scope = identity.current
+    setViewMutationBusy(true); setViewsError('')
+    try{
+      const view = await confirmationToolsSaveView(store, name, next, id)
+      if(identity.current !== scope) return null
+      setViews(previous => [...previous.filter(value => value.id !== view.id), view].sort((a,b) => a.name.localeCompare(b.name)))
+      toast.success(id ? 'Saved view updated' : 'Filter view saved')
+      return view
+    }catch(reason){if(identity.current === scope) setViewsError(confirmationToolsError(reason)); return null}
+    finally{if(identity.current === scope) setViewMutationBusy(false)}
+  }
+
+  async function deleteView(id: string): Promise<boolean>{
+    const scope = identity.current
+    setViewMutationBusy(true); setViewsError('')
+    try{
+      await confirmationToolsDeleteView(store, id)
+      if(identity.current !== scope) return false
+      setViews(previous => previous.filter(view => view.id !== id)); toast.success('Saved view deleted'); return true
+    }catch(reason){if(identity.current === scope) setViewsError(confirmationToolsError(reason)); return false}
+    finally{if(identity.current === scope) setViewMutationBusy(false)}
   }
 
   useEffect(()=>{
     if(!authed) return
+    const initial = defaultOrderFilters()
+    setFilters(initial); setViews([]); setCursorHistory([]); setNextPageInfo(null); setAssignmentConfigured(true)
     setPageInfo(null)
-    loadOrders({ page_info: null, direction: "reset" })
+    loadOrders({ page_info: null, direction: "reset", filters: initial })
+    loadViews()
     refreshStats()
     refreshAgentAnalytics()
+    return () => {ordersSequence.current++; viewsSequence.current++; ordersAbort.current?.abort(); viewsAbort.current?.abort()}
     // eslint-disable-next-line react-hooks/exhaustive-deps
   },[authed, store])
 
   function doLogout(){
+    ordersSequence.current++; viewsSequence.current++
+    ordersAbort.current?.abort(); viewsAbort.current?.abort()
     try{
       localStorage.removeItem("ptos_confirmation_token")
       localStorage.removeItem("ptos_confirmation_email")
@@ -206,9 +273,17 @@ export default function ConfirmationPage(){
     setStats({})
     setPageInfo(null)
     setNextPageInfo(null)
-    setPrevPageInfo(null)
+    setCursorHistory([])
     setPageIdx(1)
     setExpandedOrderId(null)
+    setImageItem(null); setConfirming(null); setContactModal(null); setFilters(defaultOrderFilters()); setViews([]); setViewsError(''); setOrderError(''); setOrderErrorRestart(false); setAssignmentConfigured(true); setLoading(false); setViewsLoading(false); setViewMutationBusy(false); setCodRange(null); setAgentAnalytics({})
+  }
+
+  function changeStore(value: string){
+    if(value === store) return
+    setStore(value)
+    try{localStorage.setItem('ptos_store', value)}catch{}
+    if(authed) {doLogout(); toast.info('Sign in to the selected store to view its orders.')}
   }
 
   async function onLogin(e: React.FormEvent){
@@ -241,12 +316,13 @@ export default function ConfirmationPage(){
   }
 
   async function mutateTags(orderId: string, action: "phone"|"whatsapp"|"confirm", date?: string){
-    const res = await confirmationOrderAction({ store, order_id: orderId, action, date })
-    if((res as any)?.error){
-      toast.error(String((res as any)?.error))
-      return null
-    }
-    return (res as any)?.data as { tags: string[], cod?: string }
+    const scope = identity.current
+    try{
+      const res = await confirmationOrderAction({ store, order_id: orderId, action, date })
+      if(identity.current !== scope) return null
+      if((res as any)?.error){toast.error(String((res as any)?.error)); return null}
+      return (res as any)?.data as { tags: string[], cod?: string }
+    }catch(reason){if(identity.current === scope) toast.error(confirmationToolsError(reason)); return null}
   }
 
   async function onPhoneClick(o: OrderRow){
@@ -254,6 +330,7 @@ export default function ConfirmationPage(){
     const data = await mutateTags(o.id, "phone")
     if(!data) return
     setOrders(arr=> arr.map(x=> x.id===o.id? { ...x, tags: (data.tags||[]) } : x))
+    if(filters.tag_rules.length) void loadOrders({page_info:pageInfo})
     refreshAgentAnalytics()
     setContactModal({ title: "Phone number", number: String(o.phone || ""), note: "Use this number on your phone." })
   }
@@ -264,6 +341,7 @@ export default function ConfirmationPage(){
     const data = await mutateTags(o.id, "whatsapp")
     if(!data) return
     setOrders(arr=> arr.map(x=> x.id===o.id? { ...x, tags: (data.tags||[]) } : x))
+    if(filters.tag_rules.length) void loadOrders({page_info:pageInfo})
     refreshAgentAnalytics()
     try{
       await navigator.clipboard.writeText(digits)
@@ -289,9 +367,8 @@ export default function ConfirmationPage(){
     const data = await mutateTags(orderId, "confirm", date)
     if(!data) return
     toast.success(`Confirmed (${data.cod || date})`)
-    // Remove from list (it now has cod tag and is excluded)
-    setOrders(arr=> arr.filter(x=> x.id !== orderId))
     setConfirming(null)
+    void loadOrders({page_info:null, direction:'reset'})
     refreshStats()
     refreshAgentAnalytics()
   }
@@ -305,10 +382,7 @@ export default function ConfirmationPage(){
           <form onSubmit={onLogin} className="mt-4 space-y-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Store</label>
-              <ShopifyStoreSelect value={store} onChange={(v)=> {
-                setStore(v)
-                try{ localStorage.setItem("ptos_store", v) }catch{}
-              }} className="w-full rounded-lg border px-3 py-2 text-sm">
+              <ShopifyStoreSelect value={store} onChange={changeStore} className="w-full rounded-lg border px-3 py-2 text-sm">
               </ShopifyStoreSelect>
             </div>
             <div>
@@ -340,10 +414,7 @@ export default function ConfirmationPage(){
           <div className="text-xs text-slate-500">Signed in as <span className="font-medium">{agentEmail || "agent"}</span></div>
         </div>
         <div className="flex items-center gap-2">
-          <ShopifyStoreSelect value={store} onChange={(v)=> {
-            setStore(v)
-            try{ localStorage.setItem("ptos_store", v) }catch{}
-          }} className="rounded-xl border px-2 py-1 text-sm">
+          <ShopifyStoreSelect value={store} onChange={changeStore} className="rounded-xl border px-2 py-1 text-sm">
           </ShopifyStoreSelect>
           <Link href="/" className="rounded-xl font-semibold inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-950 text-white">Home</Link>
           <button onClick={()=>{ refreshStats(); refreshAgentAnalytics(); loadOrders({ page_info: pageInfo, direction: undefined }) }} className="rounded-xl font-semibold inline-flex items-center gap-2 px-3 py-2 border bg-white hover:bg-slate-50">
@@ -394,11 +465,20 @@ export default function ConfirmationPage(){
           </div>
         </div>
 
+        <ConfirmationOrderFilters key={`${store}|${agentEmail}`} applied={filters} views={views} viewsLoading={viewsLoading} busy={loading || viewMutationBusy}
+          onApply={applyFilters} onSave={saveView} onDelete={deleteView} onReloadViews={() => void loadViews()} />
+        {viewsError && <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">{viewsError}</p>}
+
         <div className="bg-white border rounded-xl overflow-hidden">
           <div className="px-4 py-3 border-b flex items-center justify-between">
-            <div className="font-semibold">Open · Unfulfilled · Not confirmed</div>
+            <div><div className="font-semibold">{JSON.stringify(filters) === JSON.stringify(defaultOrderFilters()) ? 'Open · Unfulfilled · Not confirmed' : 'Filtered orders'}</div>
+              {codRange && <p className="mt-1 text-xs text-slate-500">Excluding {filters.cod.prefix} dates {dateLabel(codRange.start)}–{dateLabel(codRange.end)}, inclusive</p>}
+              {filters.cod.only_malformed && <p className="mt-1 text-xs text-rose-700">Only orders with malformed {filters.cod.prefix} tags</p>}
+            </div>
             <div className="text-xs text-slate-500">Page {pageIdx}</div>
           </div>
+
+          {orderError && <div role="alert" className="border-b bg-rose-50 px-4 py-3 text-sm text-rose-700">{orderError} <button type="button" onClick={() => {if(orderErrorRestart) applyFilters(filters); else void loadOrders({page_info:pageInfo})}} className="font-semibold underline">{orderErrorRestart ? 'Restart search' : 'Retry'}</button></div>}
 
           <div className="overflow-auto">
             <table className="min-w-[980px] w-full text-sm">
@@ -419,7 +499,7 @@ export default function ConfirmationPage(){
                   <tr><td colSpan={8} className="px-4 py-6 text-slate-500">Loading…</td></tr>
                 )}
                 {!loading && orders.length===0 && (
-                  <tr><td colSpan={8} className="px-4 py-6 text-slate-500">No orders found.</td></tr>
+                  <tr><td colSpan={8} className="px-4 py-6 text-slate-500">{!assignmentConfigured ? 'Your account has no assigned-order tags. Ask an administrator to configure your assignment in Confirmation Admin.' : nextPageInfo ? 'No matches in this batch. Continue searching to check the remaining orders.' : 'No orders match these filters.'}</td></tr>
                 )}
                 {!loading && orders.map(o=> {
                   const ship = (o as any)?.shipping_address || {}
@@ -463,16 +543,20 @@ export default function ConfirmationPage(){
                           {(o.tags||[]).slice(0, 8).map(t=> <TagBadge key={t} tag={t} />)}
                           {(o.tags||[]).length>8 && <span className="text-xs text-slate-500">+{(o.tags||[]).length-8}</span>}
                         </div>
+                        {!!o.malformed_cod_tags?.length && <div className="mt-2 space-y-1">
+                          {o.malformed_cod_tags.map(tag => <div key={tag} className="break-all text-xs font-semibold text-rose-700">Invalid COD tag: {tag}</div>)}
+                          {safeShopifyAdminUrl(o.shopify_admin_url) && <a href={safeShopifyAdminUrl(o.shopify_admin_url)} target="_blank" rel="noreferrer" onClick={event => event.stopPropagation()} className="inline-block text-xs font-semibold text-blue-700 underline">Fix tags in Shopify</a>}
+                        </div>}
                       </td>
                       <td className="px-4 py-3 align-top">
                         <div className="flex items-center justify-end gap-2">
-                          <button disabled={!phone} onClick={(e)=>{ e.stopPropagation(); onPhoneClick(o) }} title="Call (cycles n1/n2/n3)" className="inline-flex items-center justify-center w-9 h-9 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50">
+                          <button disabled={!phone || o.actions_available === false} onClick={(e)=>{ e.stopPropagation(); onPhoneClick(o) }} title="Call (cycles n1/n2/n3)" className="inline-flex items-center justify-center w-9 h-9 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50">
                             <Phone className="w-4 h-4 text-slate-700"/>
                           </button>
-                          <button disabled={!phone} onClick={(e)=>{ e.stopPropagation(); onWhatsAppClick(o) }} title="WhatsApp (cycles wtp1/wtp2/wtp3)" className="inline-flex items-center justify-center w-9 h-9 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50">
+                          <button disabled={!phone || o.actions_available === false} onClick={(e)=>{ e.stopPropagation(); onWhatsAppClick(o) }} title="WhatsApp (cycles wtp1/wtp2/wtp3)" className="inline-flex items-center justify-center w-9 h-9 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50">
                             <WhatsAppIcon className="w-4 h-4 text-slate-700"/>
                           </button>
-                          <button onClick={(e)=>{ e.stopPropagation(); setConfirming({ orderId: o.id, date: new Date().toISOString().slice(0,10) }) }} title="Confirmed (adds cod dd/mm/yy tag)" className="inline-flex items-center gap-2 px-3 h-9 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">
+                          <button disabled={o.actions_available === false} onClick={(e)=>{ e.stopPropagation(); setConfirming({ orderId: o.id, date: new Date().toISOString().slice(0,10) }) }} title="Confirmed (adds cod dd/mm/yy tag)" className="inline-flex items-center gap-2 px-3 h-9 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50">
                             <CheckCircle2 className="w-4 h-4"/> Confirmed
                           </button>
                         </div>
@@ -484,24 +568,26 @@ export default function ConfirmationPage(){
                           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                             {(o.line_items||[]).map((li, idx)=> {
                               const chips = variantChips(li.variant_title)
+                              const openImages = () => {if(li.id) setImageItem({orderId: o.id, lineItemId: String(li.id), title: li.title, variantTitle: li.variant_title})}
                               return (
                                 <div key={`${o.id}-${idx}`} className="rounded-xl border bg-white p-3 flex gap-3">
-                                  <div className="w-20 h-20 rounded-lg border bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                                  <button type="button" onClick={openImages} disabled={!li.id} aria-label={`View and download images for ${li.title || 'item'}${li.variant_title ? ` · ${li.variant_title}` : ''}`}
+                                    className="w-20 h-20 rounded-lg border bg-slate-50 flex items-center justify-center overflow-hidden shrink-0 hover:ring-2 hover:ring-blue-300 disabled:opacity-50">
                                     {li.image_url ? (
                                       // eslint-disable-next-line @next/next/no-img-element
                                       <img src={li.image_url} alt={li.title || "Product"} className="w-full h-full object-cover" />
                                     ) : (
                                       <ImageIcon className="w-6 h-6 text-slate-300" />
                                     )}
-                                  </div>
+                                  </button>
                                   <div className="min-w-0 flex-1">
                                     <div className="font-semibold text-sm truncate">{li.title || "Item"}</div>
                                     <div className="mt-1 flex flex-wrap gap-1.5">
                                       {chips.map(c=> (
-                                        <span key={`${c.label}-${c.value}`} className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
+                                        <button type="button" key={`${c.label}-${c.value}`} onClick={openImages} disabled={!li.id} title="View this item's product and variant images" className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50">
                                           <span className="text-blue-500">{c.label}</span>
                                           {c.value}
-                                        </span>
+                                        </button>
                                       ))}
                                     </div>
                                     <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
@@ -516,6 +602,7 @@ export default function ConfirmationPage(){
                                       <span className="text-xs text-slate-500 truncate">{li.sku ? `SKU ${li.sku}` : ""}</span>
                                       <span className="text-sm font-bold text-slate-900">{fmtMoney(li.total_price, o.currency)}</span>
                                     </div>
+                                    <button type="button" onClick={openImages} disabled={!li.id} className="mt-2 text-xs font-semibold text-blue-700 hover:underline disabled:opacity-50">View / download images</button>
                                   </div>
                                 </div>
                               )
@@ -533,26 +620,26 @@ export default function ConfirmationPage(){
           </div>
 
           <div className="px-4 py-3 border-t flex items-center justify-between">
-            <div className="text-xs text-slate-500">Shopify-style cursor pagination</div>
+            <div className="text-xs text-slate-500">{nextPageInfo ? 'More orders are available to check.' : 'End of matching orders.'}</div>
             <div className="flex items-center gap-2">
-              <button disabled={!prevPageInfo || loading} onClick={()=>{
-                setPageInfo(prevPageInfo)
-                loadOrders({ page_info: prevPageInfo, direction: "prev" })
+              <button disabled={!cursorHistory.length || loading} onClick={()=>{
+                loadOrders({ page_info: cursorHistory[cursorHistory.length - 1] ?? null, direction: "prev" })
               }} className="px-3 py-1.5 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold">Prev</button>
               <button disabled={!nextPageInfo || loading} onClick={()=>{
-                setPageInfo(nextPageInfo)
                 loadOrders({ page_info: nextPageInfo, direction: "next" })
-              }} className="px-3 py-1.5 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold">Next</button>
+              }} className="px-3 py-1.5 rounded-lg border bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold">{!orders.length && nextPageInfo ? 'Continue search' : 'Next'}</button>
             </div>
           </div>
         </div>
       </div>
 
+      {imageItem && <ConfirmationItemImages {...imageItem} store={store} onClose={() => setImageItem(null)} />}
+
       {confirming && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/30 px-4">
           <div className="w-full max-w-sm bg-white border rounded-xl shadow-xl p-4">
             <div className="font-semibold">Select COD date</div>
-            <div className="text-xs text-slate-500 mt-1">This will add a tag like <span className="font-mono">cod 23/12/25</span> and the order will disappear from the list.</div>
+            <div className="text-xs text-slate-500 mt-1">Adds a COD date tag and refreshes the order list using your current filters. Existing malformed tags can be corrected in Shopify.</div>
             <div className="mt-3">
               <input type="date" value={confirming.date} onChange={(e)=> setConfirming(v=> v? ({...v, date: e.target.value}): v)} className="w-full rounded-lg border px-3 py-2 text-sm" />
             </div>

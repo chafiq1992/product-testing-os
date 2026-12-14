@@ -10,7 +10,8 @@ from sqlalchemy.exc import IntegrityError
 
 from app import db
 from app.social_agent.models import SocialAgentPost, SocialAgentRun
-from app.social_agent.settings import PIPELINE_DEFAULTS, validate_pipeline
+from app.social_agent import content_themes
+from app.social_agent.settings import PIPELINE_DEFAULTS, upgrade_legacy_instructions, validate_pipeline
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -39,11 +40,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "brand_notes": "",
     "hashtags": ["#المغرب", "#تسوق_أونلاين"],
     "analytics_lookback_days": 30,
+    **content_themes.CONTENT_DEFAULTS,
 }
 
 CONFIG_KEY = "social_agent_config_v1"
 LEARNING_KEY = "social_agent_learning_v1"
 ANALYTICS_MARKER_KEY = "social_agent_analytics_marker_v1"
+SCHEDULER_MARKER_KEY = "social_agent_scheduler_tick_v1"
+INSTAGRAM_RECOVERY_KEY = "social_instagram_recovery_v1"
 
 
 def utcnow() -> datetime:
@@ -79,6 +83,7 @@ def get_config(store: str | None) -> dict[str, Any]:
     merged = dict(DEFAULT_CONFIG)
     if isinstance(stored, dict):
         merged.update(stored)
+    upgrade_legacy_instructions(merged)
     merged["batch_size"] = max(1, min(5, int(merged.get("batch_size") or 5)))
     merged["creative_variants"] = max(1, min(3, int(merged.get("creative_variants") or 1)))
     merged["image_provider"] = "gemini" if str(merged.get("image_provider") or "").lower() == "gemini" else "openai"
@@ -97,6 +102,7 @@ def save_config(store: str | None, patch: dict[str, Any]) -> dict[str, Any]:
         if key in allowed:
             current[key] = value
     validate_pipeline(current)
+    content_themes.validate(current)
     current["hashtags"] = [tag.strip() for tag in current["hashtags"] if tag.strip()]
     current["batch_size"] = max(1, min(5, int(current.get("batch_size") or 5)))
     current["schedule_mode"] = "rolling" if str(current.get("schedule_mode") or "rolling") == "rolling" else "legacy"
@@ -318,7 +324,10 @@ def update_post(post_id: str, **values: Any) -> dict[str, Any] | None:
             if not attr:
                 continue
             setattr(row, attr, dumps(value) if attr.endswith("_json") else value)
-        row.updated_at = utcnow()
+        # Analytics may finish while a publisher is waiting on Meta. A metrics
+        # refresh must not invalidate that publisher's pending receipt write.
+        if set(values) != {"metrics"}:
+            row.updated_at = utcnow()
         session.commit()
         session.refresh(row)
         return post_to_dict(row)
@@ -349,6 +358,47 @@ def list_run_posts(run_id: str) -> list[dict[str, Any]]:
         return [post_to_dict(row) for row in rows]
 
 
+HANDOFF_STATUSES = {"approved", "preview_ready", "partial", "publish_failed"}
+PUBLISH_TIMEOUT = timedelta(hours=1)
+
+
+def recovery_queue(store: str, offset: int, limit: int, group: str | None = None) -> dict[str, Any]:
+    with db.SessionLocal() as session:
+        statuses = set()
+        if group != "delivery":
+            statuses.update({"needs_review", "rejected", "failed"})
+        if group != "review":
+            statuses.update(HANDOFF_STATUSES | {"manual_publishing"})
+        eligible = SocialAgentPost.status.in_(statuses)
+        if group != "review":
+            eligible = or_(eligible, and_(SocialAgentPost.status == "publishing",
+                                          SocialAgentPost.updated_at < utcnow() - PUBLISH_TIMEOUT))
+        query = session.query(SocialAgentPost).filter(
+            SocialAgentPost.store == canonical_store(store), eligible,
+        )
+        total = query.count()
+        rows = query.order_by(desc(SocialAgentPost.scheduled_for), SocialAgentPost.id).offset(offset).limit(limit)
+        return {"posts": [post_to_dict(row) for row in rows], "total": total}
+
+
+def save_delivery_state(post: dict[str, Any], *, status: str, platforms: dict[str, Any],
+                        error: dict[str, Any] | None) -> dict[str, Any]:
+    """Fence operator and publisher writes against the exact state they inspected."""
+    expected = datetime.fromisoformat(post["updated_at"].removesuffix("Z"))
+    with db.SessionLocal() as session:
+        changed = session.query(SocialAgentPost).filter(
+            SocialAgentPost.id == post["id"], SocialAgentPost.store == post["store"],
+            SocialAgentPost.status == post["status"], SocialAgentPost.updated_at == expected,
+        ).update({"status": status, "platforms_json": dumps(platforms), "error_json": dumps(error),
+                  "updated_at": utcnow()}, synchronize_session=False)
+        if not changed:
+            raise RuntimeError("Delivery state changed. Refresh the post before continuing.")
+        row = session.get(SocialAgentPost, post["id"])
+        result = post_to_dict(row)
+        session.commit()
+        return result
+
+
 def recent_product_ids(store: str | None, days: int = 7) -> set[str]:
     cutoff = utcnow() - timedelta(days=max(1, days))
     with db.SessionLocal() as session:
@@ -359,13 +409,16 @@ def recent_product_ids(store: str | None, days: int = 7) -> set[str]:
         return {str(row[0]) for row in rows if row and row[0]}
 
 
-def claim_due_posts(store: str | None, now_utc: datetime, limit: int = 3) -> list[dict[str, Any]]:
+def claim_due_posts(store: str | None, now_utc: datetime, limit: int = 3,
+                    exclude: list[str] | None = None) -> list[dict[str, Any]]:
     claimed: list[dict[str, Any]] = []
     with db.SessionLocal() as session:
-        candidates = session.query(SocialAgentPost).filter(
+        candidates = session.query(SocialAgentPost.id, SocialAgentPost.status, SocialAgentPost.updated_at,
+                                   SocialAgentPost.error_json, SocialAgentPost.attempts).filter(
             SocialAgentPost.store == canonical_store(store),
             SocialAgentPost.status.in_(["approved", "partial", "publish_failed"]),
             SocialAgentPost.scheduled_for <= now_utc,
+            SocialAgentPost.id.notin_(exclude or []),
         ).order_by(SocialAgentPost.scheduled_for.asc()).all()
         for row in candidates:
             error = loads(row.error_json, {}) or {}

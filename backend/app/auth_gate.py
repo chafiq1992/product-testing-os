@@ -1,20 +1,20 @@
 """Application-wide authentication gate.
 
 Until this module existed only a handful of routers checked a login (system
-health, social agent, ad launcher, the confirmation team). Every other API —
-Shopify stores, Meta ad accounts, profit costs, prompts, campaigns — answered
+health, social agent, ad launcher, the confirmation team). Every other API â€”
+Shopify stores, Meta ad accounts, profit costs, prompts, campaigns â€” answered
 anonymously. This gate closes that without inventing a new user system; it only
 enforces the logins the app already has:
 
-* **Operator** — either credential set that already exists in the environment:
+* **Operator** â€” either credential set that already exists in the environment:
   ``PRODUCT_TESTING_USERNAME``/``PRODUCT_TESTING_PASSWORD`` (the shared login of
   the earlier whole-app gate, commit d12a904) or any ``SYSTEM_ADMIN_USERS``
   entry. Carried by the HttpOnly ``ptos_auth`` cookie, or by the existing
   system-admin bearer token (``Authorization``/``X-System-Admin-Token``) that the
   System Health, Social Agent and Ad Launcher pages already send.
-* **Wholesale vendor** — ``/api/wholesale/login`` already verified the vendor
+* **Wholesale vendor** â€” ``/api/wholesale/login`` already verified the vendor
   password but issued nothing; it now also sets the ``ptos_vendor`` cookie. A
-  vendor reaches only its own ``/api/wholesale/vendors/{id}/…`` routes, the
+  vendor reaches only its own ``/api/wholesale/vendors/{id}/â€¦`` routes, the
   wholesale upload/analyze helpers and chat (as itself).
 
 Routes that already carry their own verified credential pass straight through:
@@ -23,11 +23,13 @@ the confirmation team (per-handler tokens), the social-agent scheduler tick
 
 Only API-shaped prefixes are gated. The static Next.js export, ``/uploads``
 (Meta and Shopify fetch creatives from there by URL), ``/health`` and
-``/legal`` stay public — none of them return data the API guards.
+``/legal`` stay public â€” none of them return data the API guards.
 
 Kill switch: ``PTO_AUTH_GATE=off`` disables enforcement without a rebuild.
 """
 from __future__ import annotations
+
+from datetime import datetime
 
 import base64
 import hashlib
@@ -42,13 +44,15 @@ import time
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 log = logging.getLogger("app.auth_gate")
 
 OPERATOR_COOKIE = "ptos_auth"
 VENDOR_COOKIE = "ptos_vendor"
+CUSTOMER_COOKIE = "ptos_customer"
+SELLER_CHAT_COOKIE = "ptos_seller_chat"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 SHORT_COOKIE_MAX_AGE = 60 * 60 * 8
 
@@ -88,6 +92,12 @@ SELF_VERIFIED_PATHS = frozenset({
     "/api/social-agent/scheduler/tick",
     # Server-to-server from the delivery app, HMAC-signed with the launch secret.
     "/api/sendo/admin/connections",
+    # The Sendo wholesale bridge delegates vendor credential checks to Sendo.
+    "/api/wholesale/sendo/session",
+    "/api/wholesale/sendo/session/logout",
+    "/api/wholesale/sendo/products",
+    "/api/wholesale/sendo/customers",
+    "/api/wholesale/sendo/orders",
     # Seller login/application and handlers that verify seller bearer sessions.
     # Administrative affiliate routes remain behind the operator gate.
     "/api/affiliates/apply",
@@ -107,8 +117,17 @@ SELF_VERIFIED_PATHS = frozenset({
 })
 # The confirmation team has its own agent/admin tokens, checked in every
 # handler under this prefix; its members are not operators.
-SELF_VERIFIED_PREFIXES = ("/api/confirmation/",)
+SELF_VERIFIED_PREFIXES = ("/api/confirmation/", "/api/customers/")
 
+_SENDO_WHOLESALE_RECORD = re.compile(
+    r"/api/wholesale/sendo/(?:products/[1-9][0-9]*|customers/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+)
+_SENDO_WORKSPACE = re.compile(
+    r"/api/wholesale/sendo/workspace/(?:products|orders|customers|upload-image|analyze-image|generate-image"
+    r"|products/[1-9][0-9]*/variants/[1-9][0-9]*/inventory"
+    r"|orders/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/(?:payment|status|cancel)"
+    r"|product-batches(?:/[0-9a-f]{32}/retry)?)"
+)
 _VENDOR_SCOPED = re.compile(r"^/api/wholesale/vendors/([^/]+)/")
 VENDOR_SHARED_PATHS = frozenset({
     "/api/wholesale/upload-image",
@@ -123,6 +142,11 @@ _CHAT_BODY_IDENTITY = {
     "/api/chat/read": "me",
     "/api/chat/register": "id",
 }
+_SCOPED_CHAT_PATHS = frozenset({
+    "/api/chat/register", "/api/chat/search", "/api/chat/conversations", "/api/chat/messages",
+    "/api/chat/send", "/api/chat/read", "/api/chat/upload",
+})
+_SENDO_CHAT_CATALOG_PATHS = frozenset({"/api/chat/sendo/catalog", "/api/chat/sendo/catalog/product"})
 
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -163,6 +187,7 @@ WORKSPACE_ROUTES: tuple[tuple[str, re.Pattern, str, tuple[str, ...]], ...] = tup
         # Per-store records in this app's database.
         ("GET", r"^/api/campaign_mappings$", "query", _BOTH),
         ("POST", r"^/api/campaign_mappings$", "body", _MANAGER),
+        ("DELETE", r"^/api/campaign_mappings$", "query", _MANAGER),
         ("GET", r"^/api/campaign_meta$", "query", _MANAGER),
         ("GET", r"^/api/campaign_meta/[^/]+$", "query", _MANAGER),
         ("POST", r"^/api/campaign_meta$", "body", _MANAGER),
@@ -190,6 +215,7 @@ WORKSPACE_ROUTES: tuple[tuple[str, re.Pattern, str, tuple[str, ...]], ...] = tup
         ("POST", r"^/api/shopify/orders_count_by_collection$", "body", _MANAGER),
         ("POST", r"^/api/ads-management/bundle$", "body", _MANAGER),
         ("POST", r"^/api/ads-management/shopify-hydrate$", "body", _MANAGER),
+        ("POST", r"^/api/ads-management/product-delivery-issues$", "body", _MANAGER),
         ("POST", r"^/api/ads-management/utm-orders/warm$", "body", _MANAGER),
     )
 )
@@ -229,6 +255,8 @@ def classify(path: str) -> str:
     if path in PUBLIC_PATHS:
         return "public"
     if path in SELF_VERIFIED_PATHS or path.startswith(SELF_VERIFIED_PREFIXES):
+        return "self"
+    if _SENDO_WHOLESALE_RECORD.fullmatch(path) or _SENDO_WORKSPACE.fullmatch(path):
         return "self"
     if _VENDOR_SCOPED.match(path) or path in VENDOR_SHARED_PATHS:
         return "vendor"
@@ -401,31 +429,36 @@ def set_vendor_resolver(fn: Callable[[str], Any]) -> None:
     _vendor_resolver = fn
 
 
-def _vendor_password_hash(vendor_id: str) -> Optional[str]:
-    now = time.time()
+def invalidate_vendor_cache(vendor_id: str) -> None:
     with _vendor_cache_lock:
-        hit = _vendor_cache.get(vendor_id)
-        if hit and hit[0] > now:
-            return hit[1]
-    value: Optional[str] = None
+        _vendor_cache.pop((vendor_id or "").strip().lower(), None)
+
+
+def _vendor_record(vendor_id: str) -> Optional[dict]:
+    # Account lifetimes must be checked against current storage on every request.
+    # A cached username could otherwise authenticate an earlier account after a
+    # replacement with the same username/password, including on another worker.
     try:
         rec = _vendor_resolver(vendor_id) if _vendor_resolver else None
-        if isinstance(rec, dict) and rec.get("password_hash"):
-            value = str(rec["password_hash"])
+        return rec if isinstance(rec, dict) and rec.get("password_hash") else None
     except Exception:
         log.exception("auth gate: vendor lookup failed")
-        return None  # do not cache a failure
-    with _vendor_cache_lock:
-        _vendor_cache[vendor_id] = (now + _VENDOR_CACHE_TTL, value)
-    return value
+        return None
 
 
-def issue_vendor_token(vendor_id: str, password_hash: str, ttl: int = COOKIE_MAX_AGE) -> str:
+def _vendor_password_hash(vendor_id: str) -> Optional[str]:
+    rec = _vendor_record(vendor_id)
+    return str(rec["password_hash"]) if rec else None
+
+
+def issue_vendor_token(vendor_id: str, password_hash: str, ttl: int = COOKIE_MAX_AGE,
+                       *, account_id: str = "", chat_id: str = "") -> str:
     now = int(time.time())
     vid = (vendor_id or "").strip().lower()
-    with _vendor_cache_lock:
-        _vendor_cache.pop(vid, None)
-    return _sign({"k": "vendor", "sub": vid, "fp": _fingerprint("vendor", vid, password_hash or ""),
+    invalidate_vendor_cache(vid)
+    secret = (password_hash or "") + ("\x1f" + account_id if account_id else "")
+    return _sign({"k": "vendor", "sub": vid, "aid": account_id, "cid": chat_id or vid,
+                  "fp": _fingerprint("vendor", vid, secret),
                   "iat": now, "exp": now + ttl})
 
 
@@ -434,10 +467,61 @@ def verify_vendor_token(token: str) -> Optional[dict]:
     if not payload or payload.get("k") != "vendor":
         return None
     vid = str(payload.get("sub") or "")
-    current = _vendor_password_hash(vid)
-    if not current or not hmac.compare_digest(str(payload.get("fp")), _fingerprint("vendor", vid, current)):
+    rec = _vendor_record(vid)
+    if not rec:
         return None
+    account_id = str(rec.get("account_id") or "")
+    chat_id = str(rec.get("chat_id") or vid).strip().lower()
+    if str(payload.get("aid") or "") != account_id or str(payload.get("cid") or vid) != chat_id:
+        return None
+    current = str(rec["password_hash"]) + ("\x1f" + account_id if account_id else "")
+    if not hmac.compare_digest(str(payload.get("fp")), _fingerprint("vendor", vid, current)):
+        return None
+    payload["chat_id"] = chat_id
     return payload
+
+
+def issue_seller_chat_cookie(response: Response, request: Request, seller: dict) -> dict:
+    """Exchange an already verified seller session for a chat-only cookie."""
+    from app import db
+    from app.affiliates import Seller, SellerSession
+    from fastapi import HTTPException
+    with db.SessionLocal() as session:
+        row = session.get(Seller, str(seller.get("id") or ""))
+        if row is None or row.status != "approved":
+            raise HTTPException(403, "Approved seller sign in required")
+        bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
+        session_hash = hashlib.sha256(bearer.encode()).hexdigest()
+        source = session.get(SellerSession, session_hash)
+        if not source or source.seller_id != row.id or source.expires_at <= datetime.utcnow():
+            raise HTTPException(401, "Seller sign in required")
+        now, ttl = int(time.time()), 7 * 86400
+        chat_id = "seller:" + row.id
+        token = _sign({"k": "seller_chat", "sub": row.id, "chat_id": chat_id, "sid": session_hash,
+                       "fp": _fingerprint("seller_chat", row.id, row.password_hash),
+                       "iat": now, "exp": now + ttl})
+        set_session_cookie(response, request, SELLER_CHAT_COOKIE, token, ttl)
+        return {"id": chat_id, "chat_id": chat_id, "name": row.name,
+                "handle": row.username, "kind": "seller"}
+
+
+def verify_seller_chat_token(token: str) -> Optional[dict]:
+    payload = _unsign(token)
+    if not payload or payload.get("k") != "seller_chat":
+        return None
+    from app import db
+    from app.affiliates import Seller, SellerSession
+    with db.SessionLocal() as session:
+        row = session.get(Seller, str(payload.get("sub") or ""))
+        if row is None or row.status != "approved":
+            return None
+        source = session.get(SellerSession, str(payload.get("sid") or ""))
+        if not source or source.seller_id != row.id or source.expires_at <= datetime.utcnow():
+            return None
+        if not hmac.compare_digest(str(payload.get("fp") or ""), _fingerprint("seller_chat", row.id, row.password_hash)):
+            return None
+        payload["chat_id"] = "seller:" + row.id
+        return payload
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +548,7 @@ def _cookies(headers: dict[str, str]) -> dict[str, str]:
 
 def resolve_principals(headers: dict[str, str]) -> dict[str, Any]:
     """Every identity the request proves. Keys: operator, vendor, workspace, via_cookie."""
-    out: dict[str, Any] = {"operator": None, "vendor": None, "workspace": None, "via_cookie": False}
+    out: dict[str, Any] = {"operator": None, "vendor": None, "customer": None, "seller_chat": None, "workspace": None, "via_cookie": False}
     ws_token = (headers.get(WORKSPACE_HEADER) or "").strip()
     if ws_token:
         from app.sendo_workspace import verify_session_token  # local: avoid import cycles
@@ -490,6 +574,18 @@ def resolve_principals(headers: dict[str, str]) -> dict[str, Any]:
             out["vendor"] = vendor
             if jar.get(VENDOR_COOKIE):
                 out["via_cookie"] = True
+    if jar.get(CUSTOMER_COOKIE):
+        try:
+            from app.customer_accounts import verify_session_token
+            out["customer"] = verify_session_token(jar[CUSTOMER_COOKIE])
+            if out["customer"]:
+                out["via_cookie"] = True
+        except ImportError:
+            pass
+    if jar.get(SELLER_CHAT_COOKIE):
+        out["seller_chat"] = verify_seller_chat_token(jar[SELLER_CHAT_COOKIE])
+        if out["seller_chat"]:
+            out["via_cookie"] = True
     return out
 
 
@@ -526,16 +622,45 @@ class AuthGateMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] not in ("http", "websocket") or not gate_enabled():
+        if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         method = scope.get("method", "GET").upper() if scope["type"] == "http" else "WEBSOCKET"
         path = scope.get("path") or "/"
         kind = classify(path)
+        # Approved Sendo media authenticates its short-lived image capability in the handler.
+        if method == "GET" and re.fullmatch(r"/api/social-agent/sendo/media/[a-f0-9]{32}/[A-Za-z0-9_-]{43}\.jpg", path):
+            kind = "self"
+        headers = _headers(scope)
+        sendo_chat = kind == "chat" and (
+            headers.get("x-chat-provider") == "sendo" or _query(scope).get("provider") == ["sendo"]
+        )
+        if not gate_enabled() and not sendo_chat:
+            return await self.app(scope, receive, send)
+        # Customer routes validate their own role/session. Keep login and all
+        # cookie-authenticated writes same-origin even before that dispatch.
+        if path.startswith("/api/customers/") and method in _UNSAFE_METHODS and not _origin_ok(headers):
+            return await self._deny(scope, receive, send, 403, "cross_origin_request_blocked")
         if method == "OPTIONS" or kind in ("public", "self"):
             return await self.app(scope, receive, send)
 
-        headers = _headers(scope)
-        who = resolve_principals(headers)
+        # A browser can have independent native, Shopify, customer and operator
+        # sessions. The Sendo inbox only accepts the explicit native identity.
+        native_actor = None
+        if sendo_chat:
+            from app.sendo_wholesale_chat import read_chat_identity
+
+            if (method in _UNSAFE_METHODS or method == "WEBSOCKET") and not _origin_ok(headers):
+                return await self._deny(scope, receive, send, 403, "cross_origin_request_blocked")
+            if not self._scoped_chat_path(path) and path not in _SENDO_CHAT_CATALOG_PATHS:
+                return await self._deny(scope, receive, send, 403, "forbidden")
+            try:
+                native_actor = await read_chat_identity(headers)
+            except HTTPException as exc:
+                return await self._deny(scope, receive, send, exc.status_code, "sendo_chat_unavailable")
+
+        who = resolve_principals(headers) if native_actor is None else {
+            "operator": None, "vendor": None, "via_cookie": False,
+        }
         operator, vendor = who["operator"], who["vendor"]
 
         if (method in _UNSAFE_METHODS or method == "WEBSOCKET") and who["via_cookie"] and not _origin_ok(headers):
@@ -549,24 +674,34 @@ class AuthGateMiddleware:
             return await self._deny(scope, receive, send, 401, "unauthorized")
 
         if operator:  # operators may act on any vendor and any chat account
+            if kind == "chat":
+                scope.setdefault("state", {})["chat_operator"] = True
             return await self.app(scope, receive, send)
-        if not vendor:
-            return await self._deny(scope, receive, send, 401, "unauthorized")
-        vid = str(vendor.get("sub") or "")
 
         if kind == "vendor":
+            if not vendor:
+                return await self._deny(scope, receive, send, 401, "unauthorized")
+            vid = str(vendor.get("sub") or "")
             m = _VENDOR_SCOPED.match(path)
             if m and m.group(1).strip().lower() != vid:
                 return await self._deny(scope, receive, send, 403, "forbidden")
             return await self.app(scope, receive, send)
 
-        # kind == "chat": a vendor acts only as itself.
+        # Each page supplies an actor hint; it must match a proven session.
+        # This also handles a browser signed into merchant and customer roles.
+        actors = [native_actor.chat_id] if native_actor is not None else []
+        for principal in (who.get("customer"), who.get("seller_chat"), vendor):
+            if principal:
+                actors.append(str(principal.get("chat_id") or principal.get("sub") or "").strip().lower())
+        actors = [actor for actor in actors if actor]
+        if not actors:
+            return await self._deny(scope, receive, send, 401, "unauthorized")
+        claims = [v.strip().lower() for v in _query(scope).get("me", [])]
+        if headers.get("x-chat-actor"):
+            claims.append(headers["x-chat-actor"].strip().lower())
         m = _CHAT_WS.match(path)
-        if m and m.group(1).strip().lower() != vid:
-            return await self._deny(scope, receive, send, 403, "forbidden")
-        me = [v.strip().lower() for v in _query(scope).get("me", [])]
-        if any(v != vid for v in me):
-            return await self._deny(scope, receive, send, 403, "forbidden")
+        if m:
+            claims.append(m.group(1).strip().lower())
         field = _CHAT_BODY_IDENTITY.get(path)
         if field and method == "POST":
             body, receive = await _buffer_body(receive)
@@ -574,9 +709,24 @@ class AuthGateMiddleware:
                 claimed = str((json.loads(body or b"{}") or {}).get(field) or "").strip().lower()
             except Exception:
                 claimed = ""
-            if claimed != vid:
-                return await self._deny(scope, receive, send, 403, "forbidden")
+            claims.append(claimed)
+        if len(set(claims)) > 1 or claims and claims[0] not in actors:
+            return await self._deny(scope, receive, send, 403, "forbidden")
+        chat_id = claims[0] if claims else actors[0]
+        state = scope.setdefault("state", {})
+        state.update(chat_actor=chat_id, chat_actors=actors)
+        if native_actor is not None:
+            state["sendo_chat"] = native_actor
+        elif chat_id.startswith(("customer:", "seller:")) and not self._scoped_chat_path(path):
+            return await self._deny(scope, receive, send, 403, "forbidden")
         return await self.app(scope, receive, send)
+
+    @staticmethod
+    def _scoped_chat_path(path: str) -> bool:
+        return (
+            path in _SCOPED_CHAT_PATHS or bool(_CHAT_WS.fullmatch(path) or _CHAT_ACCOUNT.fullmatch(path))
+            or path.startswith("/chat-media/")
+        )
 
     async def _workspace(self, scope, receive, send, method: str, path: str, session: dict):
         """A Sendo merchant: allowed routes only, its own store only, no env credentials."""

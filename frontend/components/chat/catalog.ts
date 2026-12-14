@@ -1,9 +1,12 @@
-// Catalog data layer — the vendor's in-stock Shopify products, surfaced in chat.
-// Images are Shopify CDN links used directly (never uploaded/downloaded).
+// In-stock products from the signed-in vendor's commerce provider.
+
+import { chatHeaders } from './chatApi'
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL || ''
 
 export type CatalogVariant = {
+  unit_type?: 'unit' | 'weight'
+  price_unit?: string
   id: string
   title: string
   price?: string | null
@@ -16,6 +19,9 @@ export type CatalogVariant = {
 }
 
 export type CatalogProduct = {
+  unit_type?: 'unit' | 'weight'
+  price_unit?: string
+  short_code?: string
   id: string
   handle: string
   title: string
@@ -40,6 +46,9 @@ export type Catalog = { vendor: CatalogVendor; products: CatalogProduct[]; count
 
 // Compact card embedded in a chat message (keeps messages small).
 export type ProductCard = {
+  unit_type?: 'unit' | 'weight'
+  price_unit?: string
+  short_code?: string
   vendor: string
   id: string
   title: string
@@ -56,6 +65,9 @@ export type CatalogCard = { vendor: string; title: string; count: number; produc
 
 export function toProductCard(vendor: string, p: CatalogProduct): ProductCard {
   return {
+    unit_type: p.unit_type,
+    price_unit: p.price_unit,
+    short_code: p.short_code,
     vendor,
     id: p.id,
     title: p.title,
@@ -101,8 +113,16 @@ export function pcsLabel(pcs?: number[]) {
   return `${list[0]}–${list[list.length - 1]} pcs/crate`
 }
 
+function catalogRequest(path: string, params: URLSearchParams) {
+  const headers = chatHeaders()
+  const provider = headers['X-Chat-Provider'] === 'sendo' ? '/sendo' : ''
+  return fetch(`${API}/api/chat${provider}/catalog${path}?${params}`, { credentials: 'include', headers })
+}
+
 export async function fetchCatalog(vendor: string, refresh = false): Promise<Catalog> {
-  const res = await fetch(`${API}/api/chat/catalog?vendor=${encodeURIComponent(vendor)}${refresh ? '&refresh=1' : ''}`)
+  const params = new URLSearchParams({ vendor })
+  if (refresh) params.set('refresh', '1')
+  const res = await catalogRequest('', params)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const { data, error } = await res.json()
   if (error) throw new Error(error)
@@ -111,7 +131,7 @@ export async function fetchCatalog(vendor: string, refresh = false): Promise<Cat
 
 export async function fetchCatalogProduct(vendor: string, id: string): Promise<CatalogProduct | null> {
   try {
-    const res = await fetch(`${API}/api/chat/catalog/product?vendor=${encodeURIComponent(vendor)}&id=${encodeURIComponent(id)}`)
+    const res = await catalogRequest('/product', new URLSearchParams({ vendor, id }))
     if (!res.ok) return null
     const { data, error } = await res.json()
     if (error) return null

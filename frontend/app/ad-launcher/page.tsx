@@ -67,22 +67,27 @@ function metaCtaLabel(value:string){
   return String(value||'SHOP_NOW').toLowerCase().split('_').map(part=>part.charAt(0).toUpperCase()+part.slice(1)).join(' ')
 }
 
-function metaUrlParts(baseUrl:string,campaignName:string,index:number,angle:string){
+function metaUrlParts(baseUrl:string,index:number,angle:string){
   const slug=String(angle||'').toLowerCase().replace(/[^a-z0-9]+/g,'_').slice(0,50)
   const parameters=new URLSearchParams({
-    utm_source:'meta',utm_medium:'paid_social',utm_campaign:campaignName,utm_content:`adset_${index}_${slug}`,
+    utm_source:'meta',utm_medium:'paid_social',utm_campaign:'{{campaign.id}}',utm_content:`adset_${index}_${slug}`,
+    campaign_id:'{{campaign.id}}',adset_id:'{{adset.id}}',ad_id:'{{ad.id}}',
   })
+  const withMetaMacros = (value:string) => value.replace(/%7B%7B(campaign|adset|ad)\.id%7D%7D/gi, '{{$1.id}}')
+  const urlParameters=withMetaMacros(parameters.toString())
   try{
-    const finalUrl=new URL(baseUrl)
+    const destination=new URL(baseUrl)
+    parameters.forEach((_,key)=>destination.searchParams.delete(key))
+    const finalUrl=new URL(destination)
     parameters.forEach((value,key)=>finalUrl.searchParams.set(key,value))
-    return {websiteUrl:baseUrl,urlParameters:parameters.toString(),finalUrl:finalUrl.toString(),displayLink:finalUrl.hostname}
+    return {websiteUrl:destination.toString(),urlParameters,finalUrl:withMetaMacros(finalUrl.toString()),displayLink:finalUrl.hostname}
   }catch{
-    return {websiteUrl:baseUrl,urlParameters:parameters.toString(),finalUrl:baseUrl,displayLink:''}
+    return {websiteUrl:baseUrl,urlParameters,finalUrl:baseUrl,displayLink:''}
   }
 }
 
 function manualAdSheet(plan:any,adset:any,index:number,pageId?:string){
-  const urls=metaUrlParts(String(plan?.landing_url||''),String(plan?.campaign_name||''),index,String(adset?.angle||''))
+  const urls=metaUrlParts(String(plan?.landing_url||''),index,String(adset?.angle||''))
   return [
     `META AD ${String(index).padStart(2,'0')}`,
     `Campaign name: ${plan?.campaign_name||''}`,
@@ -421,7 +426,7 @@ export default function AdLauncherPage(){
         <section>
           <div className="mb-3 flex items-end justify-between"><div><h3 className="text-xl font-bold text-slate-950">{review.approved?'Approved':'Generated'} ad-set plan</h3><p className="text-sm text-slate-500">Same audience, destination, placements, and budget method. Message angle and AI creative are the controlled variables.</p></div><span className="text-xs text-slate-400">Copy: {job?.result?.model} ({job?.result?.model_reasoning_effort||'high'}) · Images: {job?.result?.image_model}</span></div>
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{plan.adsets?.map((adset:any,index:number)=>{
-            const urls=metaUrlParts(String(plan.landing_url||''),String(plan.campaign_name||''),index+1,String(adset.angle||''))
+            const urls=metaUrlParts(String(plan.landing_url||''),index+1,String(adset.angle||''))
             const pageId=String(connection?.page_id||job?.result?.meta?.page_id||'')
             const copyAll=manualAdSheet(plan,adset,index+1,pageId)
             const creativeUrls=(Array.isArray(adset.media_urls)?adset.media_urls:[]).join('\n')

@@ -7,11 +7,12 @@ import os
 import re
 import time
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import urlparse
 
 import requests
 
 from app.ad_launcher.models import PreparedAdSet, PreparedCampaign
+from app.ads_attribution import META_ID_TAGS, campaign_landing_url
 
 
 def _suffix(store: str | None) -> str:
@@ -212,18 +213,6 @@ def connection(store: str | None, ad_account_id: str | None = None) -> dict[str,
             "selected_account_id": cfg["ad_account_id"] or None,
             "error": str(error),
         }
-
-
-def _append_utm(url: str, campaign_id: str, adset_index: int, angle: str) -> str:
-    parsed = urlparse(url)
-    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    query.update({
-        "utm_source": "meta",
-        "utm_medium": "paid_social",
-        "utm_campaign": campaign_id,
-        "utm_content": f"adset_{adset_index}_{re.sub(r'[^a-z0-9]+', '_', angle.lower())[:50]}",
-    })
-    return urlunparse(parsed._replace(query=urlencode(query)))
 
 
 def _require_public_media(plan: PreparedCampaign) -> None:
@@ -569,7 +558,8 @@ def create_sales_test_campaign(
         for index, (adset_plan, item) in enumerate(zip(plan.adsets, created), start=1):
             if item["ad_id"]:
                 continue
-            destination = _append_utm(plan.landing_url, plan.campaign_name, index, adset_plan.angle)
+            angle_slug = re.sub(r"[^a-z0-9]+", "_", adset_plan.angle.lower())[:50]
+            destination = campaign_landing_url(plan.landing_url, campaign_id, "paid_social", f"adset_{index}_{angle_slug}")
             story = _story_spec(cfg, adset_plan, destination, media_handles)
             feature_spec = {
                 "creative_features_spec": _feature_opt_outs(adset_plan.media_type),
@@ -580,6 +570,7 @@ def create_sales_test_campaign(
                     creative = _request("POST", cfg, f"act_{cfg['ad_account_id']}/adcreatives", {
                         "name": item["ad_name"],
                         "object_story_spec": json.dumps(story, ensure_ascii=False),
+                        "url_tags": META_ID_TAGS,
                         "degrees_of_freedom_spec": json.dumps(feature_spec),
                     })
                     creative_id = str(creative.get("id") or "")
@@ -615,6 +606,7 @@ def create_sales_test_campaign(
                     "adset_id": item["adset_id"],
                     "creative": json.dumps({
                         "object_story_spec": story,
+                        "url_tags": META_ID_TAGS,
                         "degrees_of_freedom_spec": feature_spec,
                     }, ensure_ascii=False),
                     "status": "PAUSED",

@@ -1,79 +1,41 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import Link from 'next/link'
+import {Card,Metric,ControlRoomHeader,ControlRoomTabs,ProductionActions} from './ControlRoom'
 import {
   Activity, BarChart3, CalendarClock, CheckCircle2, ChevronDown, ChevronUp,
-  Facebook, Image as ImageIcon, Instagram, Loader2, LogIn, PackageSearch,
-  Play, Power, RefreshCcw, Save, Send, Settings2, ShieldCheck, Sparkles, XCircle,
+  Image as ImageIcon, Loader2, PackageSearch,
+  Power, RefreshCcw, Save, Send, Settings2, Sparkles, XCircle,
 } from 'lucide-react'
 import ShopifyStoreSelect from '@/components/ShopifyStoreSelect'
 import AgentSettings from './AgentSettings'
+import AdminLogin from './AdminLogin'
+import SocialAgentNav from './SocialAgentNav'
 import ManualReview from './ManualReview'
+import InstagramDelivery from './InstagramDelivery'
+import PublishingHandoff, {canHandoff, DeliveryStatus} from './PublishingHandoff'
 import {
   prepareNextSocialPost, publishDueSocialPosts, publishSocialPost,
   queueSocialAgentBatch, refreshSocialAnalytics, saveSocialAgentConfig,
-  socialAgentCatalog, socialAgentConnection, socialAgentDashboard, startSocialAgentNow,
-  systemHealthLogin, systemHealthMe,
+  socialAgentCatalog, socialAgentConnection, socialAgentDashboard, socialRecoveryPosts, startSocialAgentNow,
+  systemHealthMe,
   type SocialAgentConfig, type SocialAgentDashboard, type SocialAgentPost,
 } from '@/lib/api'
 
 const number = new Intl.NumberFormat('en-US')
 
-function Card({ children, className='' }:{ children: React.ReactNode, className?: string }){
-  return <section className={`rounded-2xl border border-slate-200 bg-white shadow-sm ${className}`}>{children}</section>
-}
-
 function StatusPill({ status }:{ status: string }){
   const tone = status==='published' ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
     : ['approved','preview_ready'].includes(status) ? 'bg-blue-50 text-blue-700 border-blue-200'
     : ['rejected','failed','publish_failed'].includes(status) ? 'bg-rose-50 text-rose-700 border-rose-200'
-    : ['generating','publishing','preparing','running'].includes(status) ? 'bg-amber-50 text-amber-700 border-amber-200'
+    : ['generating','publishing','manual_publishing','partial','preparing','running'].includes(status) ? 'bg-amber-50 text-amber-700 border-amber-200'
     : 'bg-slate-50 text-slate-600 border-slate-200'
   return <span className={`inline-flex rounded-full border px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide ${tone}`}>{status.replaceAll('_',' ')}</span>
 }
 
-function Metric({ label, value, note }:{ label:string, value:string|number, note:string }){
-  return <Card className="p-5">
-    <div className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">{label}</div>
-    <div className="mt-2 text-3xl font-bold tracking-tight text-slate-900">{value}</div>
-    <div className="mt-1 text-xs text-slate-500">{note}</div>
-  </Card>
-}
+type PostActions = {onPublish:(post:SocialAgentPost)=>void, onReview:(post:SocialAgentPost)=>void, onHandoff:(post:SocialAgentPost)=>void, busy:boolean}
 
-function AdminLogin({ onReady }:{ onReady:()=>void }){
-  const [email,setEmail]=useState('')
-  const [password,setPassword]=useState('')
-  const [busy,setBusy]=useState(false)
-  const [error,setError]=useState('')
-  async function submit(e:React.FormEvent){
-    e.preventDefault(); setBusy(true); setError('')
-    try{
-      const result=await systemHealthLogin({email,password,remember:true})
-      if(result.error || !result.data?.token) throw new Error(result.error||'Login failed')
-      localStorage.setItem('ptos_system_admin_token',result.data.token)
-      onReady()
-    }catch(err:any){ setError(String(err?.response?.data?.detail||err?.message||err)) }
-    finally{ setBusy(false) }
-  }
-  return <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
-    <form onSubmit={submit} className="w-full max-w-md rounded-3xl border border-white/10 bg-white p-7 shadow-2xl">
-      <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-fuchsia-600 text-white"><ShieldCheck/></div>
-      <h1 className="text-2xl font-bold text-slate-950">Social Agent Control Room</h1>
-      <p className="mt-2 text-sm text-slate-500">Use the same administrator account as System Health.</p>
-      <label className="mt-6 block text-xs font-semibold uppercase tracking-wide text-slate-500">Email</label>
-      <input value={email} onChange={e=>setEmail(e.target.value)} type="email" required className="mt-2 w-full rounded-xl border px-3 py-2.5 outline-none focus:ring-2 focus:ring-fuchsia-500"/>
-      <label className="mt-4 block text-xs font-semibold uppercase tracking-wide text-slate-500">Password</label>
-      <input value={password} onChange={e=>setPassword(e.target.value)} type="password" required className="mt-2 w-full rounded-xl border px-3 py-2.5 outline-none focus:ring-2 focus:ring-fuchsia-500"/>
-      {error && <div className="mt-4 rounded-xl bg-rose-50 p-3 text-sm text-rose-700">{error}</div>}
-      <button disabled={busy} className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-3 font-semibold text-white hover:bg-slate-800 disabled:opacity-50">
-        {busy?<Loader2 className="h-4 w-4 animate-spin"/>:<LogIn className="h-4 w-4"/>} Sign in
-      </button>
-    </form>
-  </div>
-}
-
-function PostCard({ post, onPublish, onReview, busy }:{ post:SocialAgentPost, onPublish:(post:SocialAgentPost)=>void, onReview:(post:SocialAgentPost)=>void, busy:boolean }){
+function PostCard({ post, onPublish, onReview, onHandoff, busy }: PostActions & {post: SocialAgentPost}){
   const [open,setOpen]=useState(false)
   const selected=(post.assets||[]).find(asset=>asset.selected)
   const image=selected?.shopify?.url || post.product?.images?.[0]?.url
@@ -102,25 +64,25 @@ function PostCard({ post, onPublish, onReview, busy }:{ post:SocialAgentPost, on
             <p className="mt-1 text-xs text-slate-500">{new Date(post.scheduled_for).toLocaleString()} · Inventory {number.format(post.product?.inventory||0)}</p>
           </div>
           <div className="flex items-center gap-2">
-            {post.platforms?.facebook?.id&&<Facebook className="h-4 w-4 text-blue-600"/>}
-            {post.platforms?.instagram?.id&&<Instagram className="h-4 w-4 text-fuchsia-600"/>}
             {reviewScore!=null&&<button type="button" onClick={()=>setOpen(!open)} aria-expanded={open} title="Show reviewer scoring reasoning" className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-offset-2 hover:ring-2 ${post.review?.decision==='approve'?'bg-emerald-50 text-emerald-700 ring-emerald-300':'bg-rose-50 text-rose-700 ring-rose-300'}`}>{post.review?.decision==='reject'?'Review blocked':`Review ${reviewScore}/100`}</button>}
           </div>
         </div>
-        {post.status==='partial'&&<p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-800">Creative approved; publishing is incomplete. {Object.entries(post.error?.platform_errors||{}).map(([platform,error])=>`${platform}: ${error}`).join(' ')}</p>}{post.strategy?.caption_ar&&<div dir="rtl" lang="ar" className="mt-4 whitespace-pre-line rounded-xl border border-slate-100 bg-slate-50 p-4 text-right text-sm leading-7 text-slate-800">{post.strategy.caption_ar}</div>}
+        {(canHandoff(post) || post.status==='published' || post.status==='publishing') && <DeliveryStatus post={post}/>}
+        {post.strategy?.caption_ar&&<div dir="rtl" lang="ar" className="mt-4 whitespace-pre-line rounded-xl border border-slate-100 bg-slate-50 p-4 text-right text-sm leading-7 text-slate-800">{post.strategy.caption_ar}</div>}
         <div className="mt-4 grid grid-cols-3 gap-2 text-center">
           <div className="rounded-xl bg-slate-50 p-2"><div className="text-lg font-bold">{number.format(metrics.reach||0)}</div><div className="text-[10px] uppercase text-slate-400">Reach</div></div>
           <div className="rounded-xl bg-slate-50 p-2"><div className="text-lg font-bold">{number.format(metrics.interactions||0)}</div><div className="text-[10px] uppercase text-slate-400">Interactions</div></div>
           <div className="rounded-xl bg-slate-50 p-2"><div className="text-lg font-bold">{Number(metrics.engagement_rate||0).toFixed(1)}%</div><div className="text-[10px] uppercase text-slate-400">Engagement</div></div>
         </div>
         <div className="mt-4 flex flex-wrap gap-2">
-          {['approved','preview_ready','partial','publish_failed'].includes(post.status)&&<button disabled={busy} onClick={()=>onPublish(post)} className="inline-flex items-center gap-2 rounded-xl bg-fuchsia-600 px-3 py-2 text-xs font-semibold text-white hover:bg-fuchsia-700 disabled:opacity-50"><Send className="h-3.5 w-3.5"/> {['partial','publish_failed'].includes(post.status)?'Retry failed platforms':'Publish now'}</button>}
+          {['approved','preview_ready','partial','publish_failed'].includes(post.status)&&['facebook','instagram'].some(key=>!post.platforms?.[key]?.id&&!post.platforms?.[key]?.verification_required)&&<button disabled={busy} onClick={()=>onPublish(post)} className="inline-flex items-center gap-2 rounded-xl bg-fuchsia-600 px-3 py-2 text-xs font-semibold text-white hover:bg-fuchsia-700 disabled:opacity-50"><Send className="h-3.5 w-3.5"/> {['partial','publish_failed'].includes(post.status)?'Retry API publishing':'Publish now'}</button>}
+          {canHandoff(post)&&<button type="button" disabled={busy} onClick={()=>onHandoff(post)} className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-900 disabled:opacity-50">{post.status==='manual_publishing'?'Resume Business Suite handoff':'Publish with Business Suite'}</button>}
           {['rejected','needs_review','failed'].includes(post.status)&&<button disabled={busy} onClick={()=>onReview(post)} className="rounded-xl bg-slate-950 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Review and publish manually</button>}
           <button onClick={()=>setOpen(!open)} className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">{open?<ChevronUp className="h-3.5 w-3.5"/>:<ChevronDown className="h-3.5 w-3.5"/>} Review details</button>
         </div>
         {post.review?.manual_approval&&<p className="mt-3 text-xs text-blue-800">Manually approved by {post.review.manual_approval.by} · {new Date(post.review.manual_approval.at).toLocaleString()}. Original AI review retained.</p>}
-        {post.error?.auto_retry_paused&&<p className="mt-3 text-sm text-amber-800">Automatic retries are paused until the publishing permission is fixed. Use Retry failed platforms after reconnecting.</p>}
-        {post.status==='publish_failed'&&<p className="mt-3 text-sm text-rose-800">{Object.entries(post.error?.platform_errors||{}).map(([platform,error])=>`${platform}: ${error}`).join(' ')||post.error?.message}</p>}
+        {post.error?.auto_retry_paused&&<p className="mt-3 text-sm text-amber-800">Automatic retries are paused. Use the Business Suite handoff to check or finish delivery.</p>}
+        {['partial','publish_failed'].includes(post.status)&&<p className="mt-3 text-sm text-amber-800">{Object.entries(post.error?.platform_errors||{}).map(([platform,error])=>`${platform}: ${error}`).join(' ')||post.error?.message}</p>}
       </div>
     </div>
     {open&&<div className="border-t bg-slate-50 p-5">
@@ -144,6 +106,63 @@ function PostCard({ post, onPublish, onReview, busy }:{ post:SocialAgentPost, on
   </Card>
 }
 
+function CreativeQueue({store, recent, revision, ...actions}: PostActions & {
+  store:string, recent:SocialAgentPost[], revision:number,
+}){
+  const [group,setGroup]=useState<'delivery'|'review'|'recent'>('delivery')
+  const [offset,setOffset]=useState(0)
+  const [result,setResult]=useState<{posts:SocialAgentPost[],total:number}|null>(null)
+  const [failure,setFailure]=useState('')
+  const [reload,setReload]=useState(0)
+  const pageSize=25
+  useEffect(()=>{
+    if(group==='recent') return
+    let active=true
+    setFailure('');setResult(null)
+    socialRecoveryPosts(store,offset,pageSize,group).then(response=>{
+      if(!active) return
+      if(response.error || !response.data) throw new Error(response.error || 'Recovery queue unavailable')
+      if(offset>0 && offset>=response.data.total){
+        setOffset(Math.max(0,Math.floor((response.data.total-1)/pageSize)*pageSize))
+      }else{
+        setResult(response.data)
+      }
+    }).catch(problem=>{if(active) setFailure(String(problem?.response?.data?.detail || problem?.message || problem))})
+    return ()=>{active=false}
+  },[store,group,offset,revision,reload])
+  const rows=group==='recent' ? recent : result?.posts
+  return <section className="space-y-4">
+    <div className="flex flex-wrap items-end justify-between gap-3">
+      <h2 className="text-xl font-bold text-slate-950">Creative queue</h2>
+      <div className="flex items-center gap-2 text-sm"><label htmlFor="creative-queue-filter">Show</label>
+        <select id="creative-queue-filter" value={group} onChange={event=>{setGroup(event.target.value as typeof group);setOffset(0)}} className="rounded-xl border bg-white px-3 py-2">
+          <option value="delivery">Ready or incomplete delivery</option>
+          <option value="review">Needs creative review</option>
+          <option value="recent">Recent history</option>
+        </select>
+      </div>
+    </div>
+    {group!=='recent' && failure ? <div role="alert" className="rounded-xl bg-amber-50 p-4 text-sm">{failure} <button className="ml-3 underline" onClick={()=>setReload(value=>value+1)}>Reload queue</button></div>
+      : !rows ? <p role="status" className="text-sm text-slate-500">Loading posts…</p>
+      : rows.length ? rows.map(post=><PostCard key={post.id} post={post} {...actions}/>)
+      : <Card className="p-8 text-center text-slate-500">{group==='delivery'?'No outstanding deliveries.':group==='review'?'No posts need creative review.':'No creative history yet.'}</Card>}
+    {group!=='recent' && result && result.total>0 && <nav aria-label="Recovery queue pages" className="flex items-center justify-between gap-3 text-sm">
+      <button className="rounded-xl border bg-white px-3 py-2 disabled:opacity-40" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-pageSize))}>Previous</button>
+      <span>{offset+1}–{offset+result.posts.length} of {number.format(result.total)}</span>
+      <button className="rounded-xl border bg-white px-3 py-2 disabled:opacity-40" disabled={offset+result.posts.length>=result.total} onClick={()=>setOffset(offset+pageSize)}>Next</button>
+    </nav>}
+  </section>
+}
+
+function SchedulerCheckIn({lastTick,checkedAt}:{lastTick?:string|null,checkedAt:number}){
+  const tick=lastTick?Date.parse(lastTick):NaN
+  if(!Number.isFinite(tick)) return <p className="mt-2 text-xs text-amber-200">No scheduler check-in recorded at last refresh.</p>
+  const overdue=checkedAt-tick>15*60*1000
+  return <p className={`mt-2 text-xs ${overdue?'text-amber-200':'text-slate-300'}`}>
+    Last check-in {new Date(tick).toLocaleString()}{overdue?' (over 15 minutes before refresh)':''}
+  </p>
+}
+
 export default function SocialAgentPage(){
   const [authed,setAuthed]=useState<boolean|null>(null)
   const [store,setStore]=useState('irrakids')
@@ -157,22 +176,35 @@ export default function SocialAgentPage(){
   const [settingsOpen,setSettingsOpen]=useState(true)
   const [tab,setTab]=useState<'dashboard'|'settings'>('dashboard')
   const [manualPost,setManualPost]=useState<string|null>(null)
+  const [handoffPost,setHandoffPost]=useState<string|null>(null)
+  const [queueRevision,setQueueRevision]=useState(0)
+  const refreshQueue=useCallback(()=>setQueueRevision(value=>value+1),[])
+  const [dashboardCheckedAt,setDashboardCheckedAt]=useState(0)
   const loadSequence=useRef(0)
   const dirty=!!config && !!dashboard && JSON.stringify(config)!==JSON.stringify(dashboard.config)
 
   useEffect(()=>{
-    try{ setStore(localStorage.getItem('ptos_store')||'irrakids') }catch{}
+    try{
+      const requestedStore = new URLSearchParams(window.location.search).get('store')
+      setStore(requestedStore==='irrakids' ? 'irrakids' : localStorage.getItem('ptos_store')||'irrakids')
+    }catch{}
     systemHealthMe().then(result=>setAuthed(!result.error)).catch(()=>setAuthed(false))
   },[])
 
   const load=useCallback(async (selected=store, includeCatalog=false)=>{
     const sequence=++loadSequence.current
     setError('')
+    setQueueRevision(value=>value+1)
+    socialAgentConnection(selected).then(meta=>{
+      if(sequence===loadSequence.current) setConnection(meta)
+    }).catch(err=>{
+      if(sequence===loadSequence.current) setConnection({error:String(err?.response?.data?.detail||err?.message||err)})
+    })
     try{
-      const [dash,meta]=await Promise.all([socialAgentDashboard(selected),socialAgentConnection(selected)])
+      const dash=await socialAgentDashboard(selected)
       if(sequence!==loadSequence.current) return
       if(dash.error||!dash.data) throw new Error(dash.error||'Dashboard unavailable')
-      setDashboard(dash.data); setConfig(dash.data.config); setConnection(meta)
+      setDashboard(dash.data); setDashboardCheckedAt(Date.now()); setConfig(dash.data.config)
       if(includeCatalog){ const products=await socialAgentCatalog(selected); if(sequence===loadSequence.current) setCatalog(products) }
     }catch(err:any){
       if(sequence!==loadSequence.current) return
@@ -213,32 +245,33 @@ export default function SocialAgentPage(){
   if(!authed) return <AdminLogin onReady={()=>setAuthed(true)}/>
 
   return <div className="min-h-screen bg-slate-50 text-slate-800">
-    <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/90 backdrop-blur">
-      <div className="mx-auto flex max-w-[1500px] flex-wrap items-center justify-between gap-3 px-4 py-3 md:px-7">
-        <div className="flex items-center gap-3"><div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-fuchsia-600 text-white"><Sparkles className="h-5 w-5"/></div><div><h1 className="font-bold text-slate-950">Organic Social Agent</h1><p className="text-xs text-slate-500">Shopify → reviewer → Facebook + Instagram</p></div></div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" role="switch" aria-checked={!!config?.enabled} onClick={toggleAgency} disabled={!config||!!busy} className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm font-semibold transition disabled:opacity-50 ${config?.enabled?'border-emerald-300 bg-emerald-50 text-emerald-800':'border-slate-300 bg-slate-100 text-slate-600'}`}><Power className="h-4 w-4"/><span>Agency {config?.enabled?'ON':'OFF'}</span><span className={`relative h-5 w-9 rounded-full transition ${config?.enabled?'bg-emerald-500':'bg-slate-300'}`}><span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${config?.enabled?'left-[18px]':'left-0.5'}`}/></span></button>
-          <ShopifyStoreSelect disabled={!!busy} value={store} onChange={value=>{if(dirty&&!window.confirm('Discard unsaved settings before changing stores?')) return;setConfig(null);setDashboard(null);setStore(value);try{localStorage.setItem('ptos_store',value)}catch{}}} className="rounded-xl border bg-white px-3 py-2 text-sm font-medium"/>
-          <button onClick={()=>{if(!dirty||window.confirm('Discard unsaved settings and refresh?')) load(store,true)}} disabled={!!busy} className="rounded-xl border bg-white p-2.5 hover:bg-slate-50"><RefreshCcw className={`h-4 w-4 ${busy?'animate-spin':''}`}/></button>
-          <Link href="/" className="rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white">Home</Link>
-        </div>
-      </div>
-    </header>
+    <ControlRoomHeader subtitle="Shopify → reviewer → Facebook + Instagram" enabled={config?.enabled} busy={!!busy} onToggle={toggleAgency}
+      onRefresh={()=>{if(!dirty||window.confirm('Discard unsaved settings and refresh?')) load(store,true)}}>
+      <ShopifyStoreSelect disabled={!!busy} value={store} onChange={value=>{if(dirty&&!window.confirm('Discard unsaved settings before changing stores?')) return;setManualPost(null);setHandoffPost(null);setConfig(null);setDashboard(null);setConnection(null);setCatalog(null);setMessage('');setStore(value);try{localStorage.setItem('ptos_store',value)}catch{}}} className="rounded-xl border bg-white px-3 py-2 text-sm font-medium"/>
+    </ControlRoomHeader>
 
     <main className="mx-auto max-w-[1500px] space-y-6 px-4 py-6 md:px-7">
+      <SocialAgentNav current={store==='irrakids'?'irrakids':undefined} allowNavigation={()=>!dirty||window.confirm('Discard unsaved settings before changing agents?')} disabled={!!busy}/>
       {message&&<div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{message}</div>}
       {error&&<div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</div>}
-      <nav aria-label="Social agent views" className="flex gap-2 border-b border-slate-200 pb-3">
-        {(['dashboard','settings'] as const).map(value=><button key={value} type="button" aria-current={tab===value?'page':undefined} onClick={()=>setTab(value)} className={`rounded-xl px-5 py-2.5 text-sm font-semibold ${tab===value?'bg-slate-950 text-white':'bg-white text-slate-600 hover:bg-slate-100'}`}>{value==='dashboard'?'Dashboard':'Settings'}</button>)}
-      </nav>
+      <ControlRoomTabs tab={tab} onChange={setTab}/>
+
+      {dashboard?.text_generator&&<div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 text-sm">
+        <div><span className="font-semibold text-slate-900">AI workspace: {dashboard.text_generator.credential_label}</span><span className={`ml-3 ${dashboard.text_generator.configured?'text-emerald-700':'text-amber-700'}`}>{dashboard.text_generator.configured?'Credential configured':'Credential missing'}</span></div>
+        <span className="text-slate-500">Caption: {config?.copy_model} · {config?.copy_reasoning} reasoning</span>
+      </div>}
 
       {tab==='dashboard'&&<>
       <section className="overflow-hidden rounded-3xl bg-slate-950 p-6 text-white md:p-8">
         <div className="grid gap-7 lg:grid-cols-[1.25fr_.75fr] lg:items-end">
           <div><div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs ${config?.enabled?'border-emerald-400/30 bg-emerald-400/10 text-emerald-200':'border-white/15 bg-white/5 text-slate-300'}`}><Power className="h-3.5 w-3.5"/>{config?.enabled?'Agency is ON':'Agency is OFF — automation paused'}</div><h2 className="mt-5 max-w-3xl text-3xl font-bold tracking-tight md:text-5xl">A governed creative team that learns from every post.</h2><p className="mt-4 max-w-2xl text-sm leading-6 text-slate-300">Continuous Shopify-backed posting from {config?.posting_window_start||'12:00'} to midnight: one reviewed product every {config?.post_interval_minutes||30} minutes, refreshed in five-product rolling batches. {dashboard?.image_generator?.label||'The selected AI generator'} builds a complete product-led post with Arabic headlines and overlays, checked against the original reference.</p></div>
-          <div className="grid gap-3 text-sm sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3"><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><div className="text-slate-400">Store channels</div><div className="mt-2 font-semibold">{connection?.data?.meta_ready&&connection?.data?.shopify?.ready?<span className="text-emerald-300">Shopify + Meta connected</span>:<span className="text-amber-300">Needs attention</span>}</div>{connection?.error&&<div className="mt-2 text-xs text-amber-200">{connection.error}</div>}{connection?.data?.shopify&&!connection.data.shopify.ready&&<div className="mt-2 text-xs text-amber-200">{connection.data.shopify.reason}</div>}</div><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><div className="text-slate-400">Image generator</div><div className={`mt-2 font-semibold ${dashboard?.image_generator?.ready?'text-emerald-300':'text-amber-300'}`}>{dashboard?.image_generator?.label||'Checking…'}</div><div className="mt-2 truncate text-xs text-slate-400">{dashboard?.image_generator?.model}</div></div><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><div className="text-slate-400">Rolling scheduler</div><div className="mt-2 font-semibold">{dashboard?.scheduler?.secret_configured?<span className="text-emerald-300">{dashboard?.scheduler?.daily_post_count||0} slots · protected</span>:<span className="text-amber-300">Secret missing</span>}</div><div className="mt-2 text-xs text-slate-400">{dashboard?.scheduler?.daily_batch_count||0} refresh batches/day</div></div></div>
+          <div className="grid gap-3 text-sm sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3"><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><div className="text-slate-400">Store channels</div><div className="mt-2 font-semibold">{connection?.data?.meta_ready&&connection?.data?.shopify?.ready?<span className="text-emerald-300">Shopify + Meta connected</span>:<span className="text-amber-300">Needs attention</span>}</div>{connection?.error&&<div className="mt-2 text-xs text-amber-200">{connection.error}</div>}{connection?.data?.shopify&&!connection.data.shopify.ready&&<div className="mt-2 text-xs text-amber-200">{connection.data.shopify.reason}</div>}</div><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><div className="text-slate-400">Image generator</div><div className={`mt-2 font-semibold ${dashboard?.image_generator?.ready?'text-emerald-300':'text-amber-300'}`}>{dashboard?.image_generator?.label||'Checking…'}</div><div className="mt-2 truncate text-xs text-slate-400">{dashboard?.image_generator?.model}</div></div><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><div className="text-slate-400">Generation scheduler</div><div className="mt-2 font-semibold">{!dashboard?.scheduler?'Awaiting scheduler details':dashboard.scheduler.secret_configured?<span className="text-emerald-300">{dashboard?.scheduler?.daily_post_count||0} slots · protected</span>:<span className="text-amber-300">Secret missing</span>}</div><div className="mt-2 text-xs text-slate-400">{dashboard?.scheduler?.daily_batch_count||0} refresh batches/day</div>{dashboard?.scheduler ? <SchedulerCheckIn lastTick={dashboard.scheduler.last_tick_at} checkedAt={dashboardCheckedAt}/> : <p className="mt-2 text-xs text-slate-300">Scheduler status unavailable.</p>}</div></div>
         </div>
       </section>
+
+      <InstagramDelivery key={store} store={store} initial={dashboard?.scheduler?.instagram_recovery}
+        enabled={dashboard?.config?.enabled} livePublish={dashboard?.config?.live_publish}
+        dashboardCheckedAt={dashboardCheckedAt} onDeliveryChange={refreshQueue}/>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
         <Metric label="Generated" value={dashboard?.stats.generated||0} note="Last 45 days"/>
@@ -269,6 +302,18 @@ export default function SocialAgentPage(){
             <label className="text-xs font-semibold uppercase text-slate-500">Attempts after rejection<input type="number" min={1} max={5} value={config.max_review_attempts} onChange={e=>setConfig({...config,max_review_attempts:Number(e.target.value)})} className="mt-2 block w-full rounded-xl border px-3 py-2 text-sm font-normal text-slate-900"/></label>
           </div>
           <div className="mt-5 grid gap-5 lg:grid-cols-2">
+            <div className="rounded-2xl border p-4"><label className="flex items-center justify-between text-sm font-semibold">Rotate post subjects<input type="checkbox" checked={config.content_themes_enabled!==false} onChange={e=>setConfig({...config,content_themes_enabled:e.target.checked})} className="h-4 w-4 accent-fuchsia-600"/></label><p className="mt-1 text-xs text-slate-500">Rotates parenting tips, brand moments, approved service promises, and offers so the feed stays varied.</p></div>
+            <div className="rounded-2xl border p-4"><label className="flex items-center justify-between text-sm font-semibold">Instagram-only extra DM discount<input type="checkbox" checked={!!config.dm_offer_enabled} onChange={e=>setConfig({...config,dm_offer_enabled:e.target.checked})} className="h-4 w-4 accent-fuchsia-600"/></label><p className="mt-1 text-xs text-slate-500">Stacks an extra follower discount computed from catalog compare-at prices; customers send the post in DM to claim.</p>
+              {!!config.dm_offer_enabled&&<div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <label className="text-xs font-semibold uppercase text-slate-500">Extra %<input type="number" min={0} max={25} value={config.dm_offer_extra_percent??25} onChange={e=>setConfig({...config,dm_offer_extra_percent:Math.trunc(Number(e.target.value)||0)})} className="mt-1 block w-full rounded-xl border px-3 py-1.5 text-sm font-normal text-slate-900"/></label>
+                <label className="text-xs font-semibold uppercase text-slate-500">Max total %<input type="number" min={10} max={90} value={config.dm_offer_max_total_percent??70} onChange={e=>setConfig({...config,dm_offer_max_total_percent:Math.trunc(Number(e.target.value)||10)})} className="mt-1 block w-full rounded-xl border px-3 py-1.5 text-sm font-normal text-slate-900"/></label>
+                <label className="text-xs font-semibold uppercase text-slate-500">Min extra %<input type="number" min={1} max={25} value={config.dm_offer_min_extra_percent??10} onChange={e=>setConfig({...config,dm_offer_min_extra_percent:Math.trunc(Number(e.target.value)||1)})} className="mt-1 block w-full rounded-xl border px-3 py-1.5 text-sm font-normal text-slate-900"/></label>
+                <label className="text-xs font-semibold uppercase text-slate-500">Every N posts<input type="number" min={2} max={10} value={config.dm_offer_every??4} onChange={e=>setConfig({...config,dm_offer_every:Math.trunc(Number(e.target.value)||4)})} className="mt-1 block w-full rounded-xl border px-3 py-1.5 text-sm font-normal text-slate-900"/></label>
+                <label className="text-xs font-semibold uppercase text-slate-500">Valid days<input type="number" min={1} max={30} value={config.dm_offer_valid_days??7} onChange={e=>setConfig({...config,dm_offer_valid_days:Math.trunc(Number(e.target.value)||7)})} className="mt-1 block w-full rounded-xl border px-3 py-1.5 text-sm font-normal text-slate-900"/></label>
+              </div>}
+            </div>
+          </div>
+          <div className="mt-5 grid gap-5 lg:grid-cols-2">
             <div className="rounded-2xl border p-4"><label className="flex items-center justify-between text-sm font-semibold">Approved quantity offer<input type="checkbox" checked={config.quantity_offer_enabled} onChange={e=>setConfig({...config,quantity_offer_enabled:e.target.checked})} className="h-4 w-4 accent-fuchsia-600"/></label><p className="mt-1 text-xs text-slate-500">The agent may use only this exact Arabic offer. Leave disabled unless checkout honors it.</p><textarea dir="rtl" lang="ar" disabled={!config.quantity_offer_enabled} value={config.approved_quantity_offer_ar} onChange={e=>setConfig({...config,approved_quantity_offer_ar:e.target.value})} placeholder="مثال: اشتر قطعتين واحصل على الثالثة مجاناً" className="mt-3 min-h-24 w-full rounded-xl border p-3 text-right text-sm disabled:bg-slate-100"/></div>
             <div className="rounded-2xl border p-4"><label className="text-sm font-semibold">Brand and compliance notes</label><p className="mt-1 text-xs text-slate-500">Facts and tone the creative team should respect. Internal notes stay in English.</p><textarea value={config.brand_notes} onChange={e=>setConfig({...config,brand_notes:e.target.value})} placeholder="Approved delivery facts, returns policy, brand tone…" className="mt-3 min-h-24 w-full rounded-xl border p-3 text-sm"/></div>
           </div>
@@ -280,7 +325,10 @@ export default function SocialAgentPage(){
       {tab==='dashboard'&&<>
       <div className="grid gap-6 xl:grid-cols-[1.1fr_.9fr]">
         <Card className="p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="flex items-center gap-2 font-bold text-slate-950"><CalendarClock className="h-5 w-5 text-fuchsia-600"/> Today&apos;s production</h2><p className="mt-1 text-xs text-slate-500">{config?.enabled?'Rolling batches refresh Shopify and keep the 30-minute queue supplied.':'Agency is OFF. Queueing, generation, and automatic publishing are paused.'}</p></div><div className="flex flex-wrap gap-2"><button onClick={()=>action('start-now',()=>startSocialAgentNow(store),'Today’s batch is started. Approved posts are due from now at the saved interval; future days keep the saved schedule.')} disabled={!!busy||!config?.enabled||dirty} title={dirty?'Save your schedule changes first':'Start today’s batch now, keeping the recurring schedule'} className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50">{busy==='start-now'?<Loader2 className="h-3.5 w-3.5 animate-spin"/>:<Play className="h-3.5 w-3.5"/>} Start now</button><button onClick={()=>action('rolling',()=>queueSocialAgentBatch(store,'rolling',true),'Current rolling batch queued; Shopify was refreshed and the first post processed.')} disabled={!!busy||!config?.enabled} className="rounded-xl border px-3 py-2 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50">Queue current batch</button><button onClick={()=>action('next',()=>prepareNextSocialPost(store),'Next queued post processed.')} disabled={!!busy||!config?.enabled} className="inline-flex items-center gap-2 rounded-xl bg-fuchsia-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">{busy==='next'?<Loader2 className="h-3.5 w-3.5 animate-spin"/>:<Play className="h-3.5 w-3.5"/>} Create next</button></div></div>
+          <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="flex items-center gap-2 font-bold text-slate-950"><CalendarClock className="h-5 w-5 text-fuchsia-600"/> Today&apos;s production</h2><p className="mt-1 text-xs text-slate-500">{config?.enabled?'Rolling batches refresh Shopify and keep the 30-minute queue supplied.':'Agency is OFF. Queueing, generation, and automatic publishing are paused.'}</p></div><ProductionActions disabled={!!busy||!config?.enabled} startDisabled={dirty} busy={busy}
+            onStart={()=>action('start-now',()=>startSocialAgentNow(store),'Today’s batch is started. Approved posts are due from now at the saved interval; future days keep the saved schedule.')}
+            onQueue={()=>action('rolling',()=>queueSocialAgentBatch(store,'rolling',true),'Current rolling batch queued; Shopify was refreshed and the first post processed.')}
+            onNext={()=>action('next',()=>prepareNextSocialPost(store),'Next queued post processed.')}/></div>
           <div className="mt-5 space-y-2">{todayPosts.length?todayPosts.slice().reverse().map(post=><div key={post.id} className="flex items-center justify-between gap-3 rounded-xl border p-3"><div className="min-w-0"><div className="truncate text-sm font-semibold">{post.product?.title}</div><div className="text-xs text-slate-500">{new Date(post.scheduled_for).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})} · {post.review?.decision==='reject'?'review blocked':`reviewer ${post.review?.score||'—'}`}</div></div><StatusPill status={post.status}/></div>):<div className="rounded-xl border border-dashed p-6 text-center text-sm text-slate-400">No posts queued for today.</div>}</div>
           <div className="mt-4 flex gap-2"><button onClick={()=>action('due',()=>publishDueSocialPosts(store),'Due approved posts processed.')} disabled={!!busy||!config?.enabled} className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50"><Send className="h-3.5 w-3.5"/> Publish due</button><button onClick={()=>action('analytics',()=>refreshSocialAnalytics(store),'Analytics and learning memory refreshed.')} disabled={!!busy} className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold hover:bg-slate-50"><BarChart3 className="h-3.5 w-3.5"/> Refresh analytics</button></div>
         </Card>
@@ -298,10 +346,21 @@ export default function SocialAgentPage(){
         <div className="mt-5 grid gap-4 md:grid-cols-3"><div><div className="text-xs font-semibold uppercase text-emerald-600">Winning patterns</div><ul className="mt-2 space-y-2 text-sm text-slate-600">{(dashboard?.learning?.winning_patterns||[]).map((x:string)=><li key={x} className="flex gap-2"><CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500"/>{x}</li>)}</ul></div><div><div className="text-xs font-semibold uppercase text-rose-600">Weak patterns</div><ul className="mt-2 space-y-2 text-sm text-slate-600">{(dashboard?.learning?.losing_patterns||[]).map((x:string)=><li key={x} className="flex gap-2"><XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500"/>{x}</li>)}</ul></div><div><div className="text-xs font-semibold uppercase text-blue-600">Next experiments</div><ul className="mt-2 space-y-2 text-sm text-slate-600">{(dashboard?.learning?.experiments||[]).map((x:string)=><li key={x} className="flex gap-2"><Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-blue-500"/>{x}</li>)}</ul></div></div>
       </Card>
 
-      {(!!connection?.data?.publishing_permissions?.missing?.facebook?.length||!!connection?.data?.publishing_blocks?.facebook||dashboard?.posts?.some(post=>String(post.error?.platform_errors?.facebook||'').includes('pages_manage_posts')))&&<Card className="border-amber-300 bg-amber-50 p-5"><h2 className="font-bold text-amber-950">Facebook publishing permission needs attention</h2><p className="mt-2 text-sm text-amber-900">Image approval cannot resolve a Meta permission error. Grant pages_manage_posts and pages_read_engagement, verify that the connected account can create Page content, and update the Page access token. Meta may require App Review / Advanced Access. Once fixed, use Retry failed platforms; existing Instagram posts will be preserved.</p><div className="mt-3 flex gap-4 text-sm font-semibold"><a href="https://developers.facebook.com/apps/" target="_blank" rel="noreferrer" className="underline">Open Meta app settings</a><a href="https://developers.facebook.com/tools/debug/accesstoken/" target="_blank" rel="noreferrer" className="underline">Check token permissions</a></div></Card>}
-      <section className="space-y-4"><div className="flex items-center justify-between"><div><h2 className="text-xl font-bold text-slate-950">Creative queue</h2><p className="text-sm text-slate-500">Review rejected drafts manually or retry incomplete publishing.</p></div><span className="text-xs text-slate-400">{dashboard?.posts?.length||0} recent posts</span></div>{dashboard?.posts?.length?dashboard.posts.map(post=><PostCard key={post.id} post={post} busy={!!busy} onReview={post=>setManualPost(post.id)} onPublish={post=>{const force=!config?.live_publish||!config?.enabled;if(window.confirm('Publish this approved post now to its remaining platforms? Platforms with a saved publication ID will be skipped.')) action(`publish-${post.id}`,()=>publishSocialPost(store,post.id,force),'Publishing attempt finished. Check the post’s platform status below.')}}/>):<Card className="p-12 text-center text-slate-400"><ImageIcon className="mx-auto mb-3"/>No creative history yet.</Card>}</section>
+      {(!!connection?.data?.publishing_permissions?.missing?.facebook?.length||!!connection?.data?.publishing_blocks?.facebook||dashboard?.posts?.some(post=>String(post.error?.platform_errors?.facebook||'').includes('pages_manage_posts')))&&<Card className="border-amber-300 bg-amber-50 p-5"><h2 className="font-bold text-amber-950">Facebook publishing permission needs attention</h2><p className="mt-2 text-sm text-amber-900">Use Publish with Business Suite on the affected post to finish Facebook delivery. To restore API publishing, check pages_manage_posts, pages_read_engagement, and the connected account’s Page access.</p><div className="mt-3 flex gap-4 text-sm font-semibold"><a href="https://developers.facebook.com/apps/" target="_blank" rel="noreferrer" className="underline">Open Meta app settings</a><a href="https://developers.facebook.com/tools/debug/accesstoken/" target="_blank" rel="noreferrer" className="underline">Check token permissions</a></div></Card>}
+      <CreativeQueue key={store} store={store} recent={dashboard?.posts||[]} revision={queueRevision} busy={!!busy}
+        onReview={post=>setManualPost(post.id)} onHandoff={post=>setHandoffPost(post.id)}
+        onPublish={post=>{
+          const force=!!config && (!config.live_publish || !config.enabled)
+          if(window.confirm('Publish this approved post now to its outstanding API destinations?')){
+            action(`publish-${post.id}`,()=>publishSocialPost(store,post.id,force),'Publishing attempt finished. Check delivery status for each destination.')
+          }
+        }}/>
+
       </>}
     </main>
+    {handoffPost && <PublishingHandoff key={`${store}-${handoffPost}`} store={store} postId={handoffPost}
+      page={connection?.data?.page} username={connection?.data?.instagram?.username}
+      onClose={()=>setHandoffPost(null)} onChanged={()=>load(store)}/>}
     {manualPost&&<ManualReview key={`${store}-${manualPost}`} store={store} postId={manualPost} onClose={()=>setManualPost(null)} onChanged={()=>load(store)}/>}
   </div>
 }

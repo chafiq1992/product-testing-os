@@ -1,17 +1,18 @@
-import os, json, time, requests
+import html, os, json, re, time, requests
 import hashlib
 import math
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from email.utils import parsedate_to_datetime
 from threading import RLock
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, quote_plus, urlparse
 from zoneinfo import ZoneInfo
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+from app.ads_attribution import META_ID_TAGS, campaign_landing_url
 from dotenv import load_dotenv
 from app.tenant_context import current_workspace
 load_dotenv()
@@ -400,6 +401,14 @@ def _list_graph_edge_all(path: str, params: dict | None = None, *, max_pages: in
         if after:
             raise RuntimeError(f"Meta page limit exceeded for {path}")
     return rows
+
+
+def campaign_source_ids(campaign_id: str):
+    """Look up exact parents without requesting ad performance for every ad set."""
+    adsets = _list_graph_edge_all(f"{campaign_id}/adsets", {"fields": "id", "limit": 500})
+    ads = _list_graph_edge_all(f"{campaign_id}/ads", {"fields": "id,adset_id", "limit": 500})
+    return ({str(ad["id"]): str(ad["adset_id"]) for ad in ads if ad.get("id") and ad.get("adset_id")},
+            {str(row["id"]) for row in adsets if row.get("id")})
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, max=16), retry=retry_if_exception(_retryable_status_error), reraise=True)
@@ -1118,17 +1127,7 @@ def create_campaign_with_ads(payload: dict, angles: list, creatives: list, landi
         # We can't log upload payload fully (URL inside), but capture path
         requests_log.append({"path": f"act_{AD_ACCOUNT_ID}/adimages", "payload": {"url": cr["image_url"]}, "response": {"image_hash": image_hash}})
 
-        # Build UTM link with adset_id for precise ad-set attribution
-        # ad_id will be added after ad creation via update
-        from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
-        utm_params = urlencode({
-            "utm_source": "meta",
-            "utm_medium": "cpc",
-            "utm_campaign": camp["id"],
-            "utm_content": a["name"],
-            "adset_id": adset["id"],
-        })
-        utm_link = f"{landing_url}?{utm_params}"
+        utm_link = campaign_landing_url(landing_url, camp["id"], "cpc", a["name"])
 
         story_spec = {
             "page_id": PAGE_ID,
@@ -1142,7 +1141,8 @@ def create_campaign_with_ads(payload: dict, angles: list, creatives: list, landi
 
         creative_payload = {
             "name": f"{a['name']} Creative",
-            "object_story_spec": json.dumps(story_spec)
+            "object_story_spec": json.dumps(story_spec),
+            "url_tags": META_ID_TAGS,
         }
         requests_log.append({"path": f"act_{AD_ACCOUNT_ID}/adcreatives", "payload": creative_payload})
         creative = _post(f"act_{AD_ACCOUNT_ID}/adcreatives", creative_payload)
@@ -1157,30 +1157,6 @@ def create_campaign_with_ads(payload: dict, angles: list, creatives: list, landi
         requests_log.append({"path": f"act_{AD_ACCOUNT_ID}/ads", "payload": ad_payload})
         ad = _post(f"act_{AD_ACCOUNT_ID}/ads", ad_payload)
         requests_log[-1]["response"] = ad
-
-        # Update the creative link to include the ad_id now that we have it
-        try:
-            updated_utm_params = urlencode({
-                "utm_source": "meta",
-                "utm_medium": "cpc",
-                "utm_campaign": camp["id"],
-                "utm_content": a["name"],
-                "adset_id": adset["id"],
-                "ad_id": ad["id"],
-            })
-            updated_link = f"{landing_url}?{updated_utm_params}"
-            updated_story_spec = {
-                "page_id": PAGE_ID,
-                "link_data": {
-                    "image_hash": image_hash,
-                    "link": updated_link,
-                    "message": a["primaries"][0],
-                    "name": a["headlines"][0]
-                }
-            }
-            _post(creative["id"], {"object_story_spec": json.dumps(updated_story_spec)})
-        except Exception:
-            pass  # Non-critical: the adset_id is already in the URL from creation
 
         results["adsets"].append({
             "adset_id": adset["id"],
@@ -1284,6 +1260,7 @@ def create_draft_image_campaign(ad: dict) -> dict:
 
     creative_payload = {
         "name": ad.get("creative_name") or "Image Ad Creative",
+        "url_tags": META_ID_TAGS,
         "object_story_spec": json.dumps(story_spec),
     }
     requests_log.append({"path": f"act_{AD_ACCOUNT_ID}/adcreatives", "payload": creative_payload})
@@ -1414,6 +1391,7 @@ def create_draft_carousel_campaign(ad: dict) -> dict:
 
     creative_payload = {
         "name": ad.get("creative_name") or "Carousel Ad Creative",
+        "url_tags": META_ID_TAGS,
         "object_story_spec": json.dumps(story_spec),
     }
     requests_log.append({"path": f"act_{AD_ACCOUNT_ID}/adcreatives", "payload": creative_payload})
@@ -1505,3 +1483,1037 @@ def get_campaign_ad_creatives(campaign_id: str) -> list[dict]:
         })
 
     return out
+
+
+# -------- Ad Creative Media & In-App Playback Helpers --------
+
+_IFRAME_SRC_RE = re.compile(r"<iframe[^>]+src=[\"']([^\"']+)[\"']", re.IGNORECASE)
+_ALLOWED_FACEBOOK_IFRAME_HOSTS = {
+    "www.facebook.com",
+    "facebook.com",
+    "m.facebook.com",
+    "web.facebook.com",
+}
+_ALLOWED_FACEBOOK_IFRAME_PATH_PREFIXES = (
+    "/ads/api/preview_iframe.php",
+    "/plugins/video.php",
+    "/plugins/post.php",
+    "/video/embed",
+)
+_ALLOWED_AD_PREVIEW_FORMATS = (
+    "MOBILE_FEED_STANDARD",
+    "DESKTOP_FEED_STANDARD",
+    "INSTAGRAM_STANDARD",
+    "INSTAGRAM_REELS",
+    "INSTAGRAM_STORY",
+    "FACEBOOK_REELS_MOBILE",
+)
+_AD_MEDIA_CREATIVE_FIELDS = (
+    "id,name,title,body,object_type,image_url,image_hash,thumbnail_url,video_id,"
+    "object_story_id,effective_object_story_id,effective_instagram_media_id,"
+    "object_story_spec,asset_feed_spec"
+)
+_AD_MEDIA_CREATIVE_FIELDS_LEAN = (
+    "id,name,title,body,object_type,image_url,image_hash,thumbnail_url,video_id,"
+    "effective_object_story_id,object_story_spec,asset_feed_spec"
+)
+_AD_STATUS_ORDER = {
+    "ACTIVE": 0,
+    "PAUSED": 1,
+    "ADSET_PAUSED": 2,
+    "CAMPAIGN_PAUSED": 2,
+    "PENDING_REVIEW": 3,
+    "IN_PROCESS": 3,
+    "PREAPPROVED": 3,
+    "WITH_ISSUES": 4,
+    "DISAPPROVED": 4,
+    "ARCHIVED": 5,
+}
+
+
+def _safe_http_url(url: str | None) -> str | None:
+    text = str(url or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = urlparse(text)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return text
+    except Exception:
+        return None
+    return None
+
+
+def _normalize_facebook_permalink(raw: str | None) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("/"):
+        return f"https://www.facebook.com{text}"
+    return _safe_http_url(text)
+
+
+def _extract_safe_facebook_iframe_url(raw_html: str | None) -> str | None:
+    text = str(raw_html or "").strip()
+    if not text:
+        return None
+    match = _IFRAME_SRC_RE.search(text)
+    if not match:
+        return None
+    candidate = html.unescape(match.group(1)).strip()
+    try:
+        parsed = urlparse(candidate)
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _ALLOWED_FACEBOOK_IFRAME_HOSTS:
+        return None
+    if not any(parsed.path.startswith(prefix) for prefix in _ALLOWED_FACEBOOK_IFRAME_PATH_PREFIXES):
+        return None
+    return candidate
+
+
+def _facebook_video_plugin_url(permalink_url: str | None) -> str | None:
+    normalized = _normalize_facebook_permalink(permalink_url)
+    if not normalized:
+        return None
+    try:
+        parsed = urlparse(normalized)
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_FACEBOOK_IFRAME_HOSTS:
+        return None
+    path_lower = (parsed.path or "").lower()
+    if not any(marker in path_lower for marker in ("/videos/", "/watch", "/reel/", "/reels/")):
+        return None
+    return f"https://www.facebook.com/plugins/video.php?href={quote_plus(normalized)}&show_text=false"
+
+
+def _best_video_thumbnail(video: dict | None) -> str | None:
+    if not isinstance(video, dict):
+        return None
+    thumbs_raw = video.get("thumbnails")
+    rows = thumbs_raw.get("data") if isinstance(thumbs_raw, dict) else thumbs_raw
+    candidates: list[tuple[int, int, int, str]] = []
+    if isinstance(rows, list):
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            uri = _safe_http_url(item.get("uri"))
+            if not uri:
+                continue
+            preferred = 1 if item.get("is_preferred") else 0
+            width = int(item.get("width") or 0)
+            height = int(item.get("height") or 0)
+            candidates.append((preferred, width * height, width, uri))
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0][3]
+    return _safe_http_url(video.get("picture"))
+
+
+def _ad_status_rank(status: str | None) -> int:
+    return _AD_STATUS_ORDER.get(str(status or "").upper(), 6)
+
+
+def _extract_story_page_id(creative: dict | None) -> str | None:
+    if not isinstance(creative, dict):
+        return None
+    story = creative.get("object_story_spec") if isinstance(creative.get("object_story_spec"), dict) else {}
+    page_id = str(story.get("page_id") or "").strip()
+    if page_id:
+        return page_id
+    for key in ("effective_object_story_id", "object_story_id"):
+        raw = str(creative.get(key) or "").strip()
+        if "_" in raw:
+            prefix = raw.split("_", 1)[0].strip()
+            if prefix.isdigit():
+                return prefix
+    return None
+
+
+def _collect_creative_asset_refs(creative: dict | None) -> tuple[set[str], set[str], bool]:
+    """Collect image hashes, video IDs, and whether a direct full-res image exists."""
+    image_hashes: set[str] = set()
+    video_ids: set[str] = set()
+    has_direct_full_image = False
+    if not isinstance(creative, dict):
+        return image_hashes, video_ids, has_direct_full_image
+
+    def _add_hash(val):
+        h = str(val or "").strip()
+        if h:
+            image_hashes.add(h)
+
+    def _add_video(val):
+        v = str(val or "").strip()
+        if v:
+            video_ids.add(v)
+
+    _add_hash(creative.get("image_hash"))
+    _add_video(creative.get("video_id"))
+    if _safe_http_url(creative.get("image_url")):
+        has_direct_full_image = True
+
+    story = creative.get("object_story_spec") if isinstance(creative.get("object_story_spec"), dict) else {}
+    link_data = story.get("link_data") if isinstance(story.get("link_data"), dict) else {}
+    video_data = story.get("video_data") if isinstance(story.get("video_data"), dict) else {}
+    photo_data = story.get("photo_data") if isinstance(story.get("photo_data"), dict) else {}
+    template_data = story.get("template_data") if isinstance(story.get("template_data"), dict) else {}
+
+    _add_hash(link_data.get("image_hash"))
+    if _safe_http_url(link_data.get("image_url") or link_data.get("picture")):
+        has_direct_full_image = True
+
+    _add_video(video_data.get("video_id"))
+    _add_hash(video_data.get("image_hash"))
+    if _safe_http_url(video_data.get("image_url")):
+        has_direct_full_image = True
+
+    _add_hash(photo_data.get("image_hash"))
+    if _safe_http_url(photo_data.get("url")):
+        has_direct_full_image = True
+
+    for container in (link_data, template_data):
+        children = container.get("child_attachments")
+        if isinstance(children, list):
+            for child in children:
+                if not isinstance(child, dict):
+                    continue
+                _add_hash(child.get("image_hash"))
+                _add_video(child.get("video_id"))
+                if _safe_http_url(child.get("image_url") or child.get("picture")):
+                    has_direct_full_image = True
+
+    asset_feed = creative.get("asset_feed_spec") if isinstance(creative.get("asset_feed_spec"), dict) else {}
+    if isinstance(asset_feed.get("images"), list):
+        for item in asset_feed["images"]:
+            if not isinstance(item, dict):
+                continue
+            _add_hash(item.get("hash"))
+            if _safe_http_url(item.get("url")):
+                has_direct_full_image = True
+    if isinstance(asset_feed.get("videos"), list):
+        for item in asset_feed["videos"]:
+            if not isinstance(item, dict):
+                continue
+            _add_video(item.get("video_id"))
+            _add_hash(item.get("thumbnail_hash"))
+
+    return image_hashes, video_ids, has_direct_full_image
+
+
+def _fetch_ad_images_map(account_id: str | None, image_hashes: list[str]) -> dict[str, str]:
+    acct = str(account_id or AD_ACCOUNT_ID or "").strip().removeprefix("act_")
+    hashes = [str(h or "").strip() for h in (image_hashes or []) if str(h or "").strip()]
+    if not acct or not hashes:
+        return {}
+    unique_hashes = list(dict.fromkeys(hashes))
+    out: dict[str, str] = {}
+    for start in range(0, len(unique_hashes), 50):
+        chunk = unique_hashes[start : start + 50]
+        try:
+            res = _get(
+                f"act_{acct}/adimages",
+                {"hashes": json.dumps(chunk), "fields": "hash,url,permalink_url,url_128", "limit": 100},
+            )
+            rows = (res or {}).get("data") or []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                h = str(row.get("hash") or "").strip()
+                url = _safe_http_url(row.get("url") or row.get("permalink_url") or row.get("url_128"))
+                if h and url:
+                    out[h] = url
+        except MetaRateLimitError:
+            break
+        except Exception:
+            continue
+    return out
+
+
+def _fetch_page_access_token(page_id: str) -> str | None:
+    pid = str(page_id or "").strip()
+    if not pid:
+        return None
+    try:
+        res = _get(pid, {"fields": "access_token"})
+        token = str((res or {}).get("access_token") or "").strip()
+        return token or None
+    except Exception:
+        return None
+
+
+def _normalize_video_payload(video_id: str, raw: dict | None) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    permalink = _normalize_facebook_permalink(raw.get("permalink_url"))
+    embed_url = _extract_safe_facebook_iframe_url(raw.get("embed_html")) or _facebook_video_plugin_url(permalink)
+    duration = _parse_float(raw.get("length"))
+    return {
+        "video_id": str(raw.get("id") or video_id),
+        "video_url": _safe_http_url(raw.get("source")),
+        "thumbnail_url": _best_video_thumbnail(raw),
+        "duration": round(duration, 1) if duration is not None and duration >= 0 else None,
+        "title": str(raw.get("title") or "").strip(),
+        "description": str(raw.get("description") or "").strip(),
+        "permalink_url": permalink,
+        "embed_url": embed_url,
+    }
+
+
+def _fetch_single_video_info(video_id: str, *, page_token: str | None = None) -> dict | None:
+    vid = str(video_id or "").strip()
+    if not vid:
+        return None
+    field_variants = (
+        "id,source,picture,length,title,description,permalink_url,embed_html,thumbnails{uri,width,height,is_preferred}",
+        "id,source,picture,length,title,permalink_url,embed_html",
+        "id,source,picture,length,permalink_url",
+    )
+
+    def _query(fields: str):
+        return _get(vid, {"fields": fields})
+
+    for fields in field_variants:
+        try:
+            if page_token:
+                with meta_access_token_scope(page_token):
+                    res = _query(fields)
+            else:
+                res = _query(fields)
+            if isinstance(res, dict) and (res.get("id") or res.get("source") or res.get("picture") or res.get("thumbnails")):
+                return _normalize_video_payload(vid, res)
+        except MetaRateLimitError:
+            break
+        except Exception:
+            continue
+    return None
+
+
+def _merge_video_info(base: dict | None, extra: dict | None) -> dict | None:
+    if not base:
+        return extra
+    if not extra:
+        return base
+    merged = dict(base)
+    for key in ("video_url", "thumbnail_url", "duration", "title", "description", "permalink_url", "embed_url"):
+        if not merged.get(key) and extra.get(key):
+            merged[key] = extra[key]
+    return merged
+
+
+def _fetch_video_details_map(video_ids: list[str], *, page_ids: list[str] | None = None) -> dict[str, dict]:
+    unique_ids = list(dict.fromkeys(str(v or "").strip() for v in (video_ids or []) if str(v or "").strip()))[:40]
+    if not unique_ids:
+        return {}
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(unique_ids))) as executor:
+        futures = {
+            vid: executor.submit(copy_context().run, _fetch_single_video_info, vid)
+            for vid in unique_ids
+        }
+        for vid, fut in futures.items():
+            try:
+                info = fut.result()
+                if info:
+                    out[vid] = info
+            except Exception:
+                pass
+
+    # If a video belongs to a Facebook Page, Meta often hides `source` unless
+    # queried with that Page's access token. Attempt best-effort Page token upgrade.
+    missing_source = [vid for vid in unique_ids if not (out.get(vid) or {}).get("video_url")]
+    unique_pages = list(dict.fromkeys(str(p or "").strip() for p in (page_ids or []) if str(p or "").strip()))[:3]
+    if missing_source and unique_pages:
+        page_tokens: list[str] = []
+        for pid in unique_pages:
+            tok = _fetch_page_access_token(pid)
+            if tok and tok not in page_tokens:
+                page_tokens.append(tok)
+        for tok in page_tokens:
+            still_missing = [vid for vid in missing_source if not (out.get(vid) or {}).get("video_url")]
+            if not still_missing:
+                break
+            with ThreadPoolExecutor(max_workers=min(4, len(still_missing))) as executor:
+                futures = {
+                    vid: executor.submit(copy_context().run, _fetch_single_video_info, vid, page_token=tok)
+                    for vid in still_missing
+                }
+                for vid, fut in futures.items():
+                    try:
+                        extra = fut.result()
+                        if extra:
+                            out[vid] = _merge_video_info(out.get(vid), extra) or extra
+                    except Exception:
+                        pass
+    return out
+
+
+def _fetch_highres_creatives_map(creative_ids: list[str]) -> dict[str, dict]:
+    unique_ids = list(dict.fromkeys(str(c or "").strip() for c in (creative_ids or []) if str(c or "").strip()))[:30]
+    if not unique_ids:
+        return {}
+
+    def _load_one(cid: str) -> dict | None:
+        for fields in (_AD_MEDIA_CREATIVE_FIELDS, _AD_MEDIA_CREATIVE_FIELDS_LEAN, "id,name,title,body,object_type,image_url,thumbnail_url,video_id"):
+            try:
+                res = _get(cid, {"fields": fields, "thumbnail_width": 720, "thumbnail_height": 720})
+                if isinstance(res, dict) and res.get("id"):
+                    return res
+            except Exception:
+                continue
+        return None
+
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(unique_ids))) as executor:
+        futures = {cid: executor.submit(copy_context().run, _load_one, cid) for cid in unique_ids}
+        for cid, fut in futures.items():
+            try:
+                res = fut.result()
+                if res:
+                    out[cid] = res
+            except Exception:
+                pass
+    return out
+
+
+def _fetch_story_media_hint(story_id: str, *, page_token: str | None = None) -> dict | None:
+    sid = str(story_id or "").strip()
+    if not sid:
+        return None
+    params = {"fields": "full_picture,permalink_url,attachments{media_type,media,target,url,title,description,subattachments}"}
+    try:
+        if page_token:
+            with meta_access_token_scope(page_token):
+                res = _get(sid, params)
+        else:
+            res = _get(sid, params)
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+
+    hint: dict = {
+        "image_url": _safe_http_url(res.get("full_picture")),
+        "permalink_url": _normalize_facebook_permalink(res.get("permalink_url")),
+        "video_id": None,
+        "carousel_items": [],
+    }
+    attachments = ((res.get("attachments") or {}).get("data") if isinstance(res.get("attachments"), dict) else None) or []
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        mtype = str(att.get("media_type") or "").lower()
+        target = att.get("target") if isinstance(att.get("target"), dict) else {}
+        media = att.get("media") if isinstance(att.get("media"), dict) else {}
+        media_img = (media.get("image") or {}).get("src") if isinstance(media.get("image"), dict) else None
+        if not hint["image_url"]:
+            hint["image_url"] = _safe_http_url(media_img)
+        if mtype == "video" and target.get("id") and not hint["video_id"]:
+            hint["video_id"] = str(target.get("id")).strip()
+        sub = ((att.get("subattachments") or {}).get("data") if isinstance(att.get("subattachments"), dict) else None) or []
+        if len(sub) >= 2:
+            cards: list[dict] = []
+            for idx, item in enumerate(sub):
+                if not isinstance(item, dict):
+                    continue
+                sub_media = item.get("media") if isinstance(item.get("media"), dict) else {}
+                sub_img = _safe_http_url((sub_media.get("image") or {}).get("src") if isinstance(sub_media.get("image"), dict) else None)
+                sub_target = item.get("target") if isinstance(item.get("target"), dict) else {}
+                sub_type = str(item.get("media_type") or "").lower()
+                sub_vid = str(sub_target.get("id") or "").strip() if sub_type == "video" else ""
+                if sub_img or sub_vid:
+                    cards.append({
+                        "index": idx,
+                        "media_type": "video" if sub_vid else "image",
+                        "image_url": sub_img,
+                        "thumbnail_url": sub_img,
+                        "video_id": sub_vid or None,
+                        "headline": str(item.get("title") or "").strip(),
+                        "description": str(item.get("description") or "").strip(),
+                        "link": _safe_http_url(item.get("url")) or "",
+                    })
+            if len(cards) >= 2:
+                hint["carousel_items"] = cards
+    return hint
+
+
+def _first_asset_feed_text(items) -> str:
+    if not isinstance(items, list):
+        return ""
+    for item in items:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if text:
+                return text
+        elif isinstance(item, str) and item.strip():
+            return item.strip()
+    return ""
+
+
+def _build_ad_media_item(
+    ad: dict,
+    *,
+    image_url_by_hash: dict[str, str],
+    video_by_id: dict[str, dict],
+    story_hints: dict[str, dict] | None = None,
+) -> dict:
+    ad = ad if isinstance(ad, dict) else {}
+    creative = ad.get("creative") if isinstance(ad.get("creative"), dict) else {}
+    story = creative.get("object_story_spec") if isinstance(creative.get("object_story_spec"), dict) else {}
+    link_data = story.get("link_data") if isinstance(story.get("link_data"), dict) else {}
+    video_data = story.get("video_data") if isinstance(story.get("video_data"), dict) else {}
+    photo_data = story.get("photo_data") if isinstance(story.get("photo_data"), dict) else {}
+    template_data = story.get("template_data") if isinstance(story.get("template_data"), dict) else {}
+    asset_feed = creative.get("asset_feed_spec") if isinstance(creative.get("asset_feed_spec"), dict) else {}
+    story_id = str(creative.get("effective_object_story_id") or creative.get("object_story_id") or "").strip()
+    story_hint = (story_hints or {}).get(story_id) or {}
+
+    def _resolve_hash(h: str | None) -> str | None:
+        key = str(h or "").strip()
+        return image_url_by_hash.get(key) if key else None
+
+    ad_id = str(ad.get("id") or "").strip()
+    adset_id = str(ad.get("adset_id") or "").strip()
+    account_id = str(ad.get("account_id") or "").strip().removeprefix("act_")
+    status = str(ad.get("effective_status") or ad.get("configured_status") or ad.get("status") or "").upper()
+    creative_id = str(creative.get("id") or "").strip()
+    object_type = str(creative.get("object_type") or "").upper()
+    page_id = _extract_story_page_id(creative)
+    preview_shareable_link = _safe_http_url(ad.get("preview_shareable_link"))
+
+    creative_thumbnail = _safe_http_url(creative.get("thumbnail_url"))
+    creative_image = _resolve_hash(creative.get("image_hash")) or _safe_http_url(creative.get("image_url"))
+
+    # Copy fields
+    cta_obj = (
+        (video_data.get("call_to_action") if isinstance(video_data.get("call_to_action"), dict) else None)
+        or (link_data.get("call_to_action") if isinstance(link_data.get("call_to_action"), dict) else None)
+        or (template_data.get("call_to_action") if isinstance(template_data.get("call_to_action"), dict) else None)
+        or {}
+    )
+    cta_type = str(cta_obj.get("type") or "").strip()
+    if not cta_type and isinstance(asset_feed.get("call_to_action_types"), list) and asset_feed["call_to_action_types"]:
+        cta_type = str(asset_feed["call_to_action_types"][0] or "").strip()
+
+    headline = (
+        str(video_data.get("title") or "").strip()
+        or str(link_data.get("name") or link_data.get("title") or "").strip()
+        or str(template_data.get("name") or "").strip()
+        or _first_asset_feed_text(asset_feed.get("titles"))
+        or str(creative.get("title") or "").strip()
+    )
+    primary_text = (
+        str(video_data.get("message") or "").strip()
+        or str(link_data.get("message") or "").strip()
+        or str(photo_data.get("caption") or "").strip()
+        or str(template_data.get("message") or "").strip()
+        or _first_asset_feed_text(asset_feed.get("bodies"))
+        or str(creative.get("body") or "").strip()
+    )
+    description = (
+        str(video_data.get("link_description") or "").strip()
+        or str(link_data.get("description") or "").strip()
+        or str(template_data.get("description") or "").strip()
+        or _first_asset_feed_text(asset_feed.get("descriptions"))
+    )
+    cta_link = (cta_obj.get("value") or {}).get("link") if isinstance(cta_obj.get("value"), dict) else None
+    asset_link = None
+    if isinstance(asset_feed.get("link_urls"), list):
+        for item in asset_feed["link_urls"]:
+            if isinstance(item, dict) and item.get("website_url"):
+                asset_link = item.get("website_url")
+                break
+    landing_url = _safe_http_url(
+        cta_link or link_data.get("link") or template_data.get("link") or asset_link
+    ) or ""
+
+    # 1) Carousel cards (link_data / template_data child_attachments)
+    carousel_items: list[dict] = []
+    raw_children = link_data.get("child_attachments") or template_data.get("child_attachments") or []
+    if isinstance(raw_children, list) and len(raw_children) >= 2:
+        for idx, child in enumerate(raw_children):
+            if not isinstance(child, dict):
+                continue
+            c_vid = str(child.get("video_id") or "").strip()
+            c_vinfo = video_by_id.get(c_vid) if c_vid else None
+            c_img = (
+                _resolve_hash(child.get("image_hash"))
+                or _safe_http_url(child.get("image_url") or child.get("picture"))
+            )
+            c_thumb = c_img or (c_vinfo or {}).get("thumbnail_url") or creative_thumbnail
+            c_type = "video" if c_vid else "image"
+            if not (c_thumb or c_vid or c_img):
+                continue
+            carousel_items.append({
+                "index": idx,
+                "media_type": c_type,
+                "thumbnail_url": c_thumb,
+                "image_url": c_img if c_type == "image" else (c_img or (c_vinfo or {}).get("thumbnail_url")),
+                "video_id": c_vid or None,
+                "video_url": (c_vinfo or {}).get("video_url"),
+                "video_duration": (c_vinfo or {}).get("duration"),
+                "embed_url": (c_vinfo or {}).get("embed_url"),
+                "permalink_url": (c_vinfo or {}).get("permalink_url"),
+                "headline": str(child.get("name") or "").strip(),
+                "description": str(child.get("description") or "").strip(),
+                "link": _safe_http_url(child.get("link")) or landing_url,
+            })
+
+    # 2) Multi-asset dynamic / Advantage+ creatives (asset_feed_spec)
+    feed_assets: list[dict] = []
+    if not carousel_items and asset_feed:
+        seen_vids: set[str] = set()
+        for item in (asset_feed.get("videos") or []):
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("video_id") or "").strip()
+            if not vid or vid in seen_vids:
+                continue
+            seen_vids.add(vid)
+            vinfo = video_by_id.get(vid) or {}
+            thumb = (
+                _resolve_hash(item.get("thumbnail_hash"))
+                or _safe_http_url(item.get("thumbnail_url"))
+                or vinfo.get("thumbnail_url")
+                or creative_thumbnail
+            )
+            feed_assets.append({
+                "index": len(feed_assets),
+                "media_type": "video",
+                "thumbnail_url": thumb,
+                "image_url": thumb,
+                "video_id": vid,
+                "video_url": vinfo.get("video_url"),
+                "video_duration": vinfo.get("duration"),
+                "embed_url": vinfo.get("embed_url"),
+                "permalink_url": vinfo.get("permalink_url"),
+                "headline": headline,
+                "description": description,
+                "link": landing_url,
+            })
+        seen_imgs: set[str] = set()
+        for item in (asset_feed.get("images") or []):
+            if not isinstance(item, dict):
+                continue
+            img_url = _resolve_hash(item.get("hash")) or _safe_http_url(item.get("url"))
+            if not img_url or img_url in seen_imgs:
+                continue
+            seen_imgs.add(img_url)
+            feed_assets.append({
+                "index": len(feed_assets),
+                "media_type": "image",
+                "thumbnail_url": img_url,
+                "image_url": img_url,
+                "video_id": None,
+                "video_url": None,
+                "video_duration": None,
+                "embed_url": None,
+                "permalink_url": None,
+                "headline": headline,
+                "description": description,
+                "link": landing_url,
+            })
+        if len(feed_assets) >= 2:
+            carousel_items = feed_assets
+
+    # 3) Boosted story carousel fallback
+    if not carousel_items and story_hint.get("carousel_items"):
+        for idx, card in enumerate(story_hint["carousel_items"]):
+            c_vid = str(card.get("video_id") or "").strip()
+            c_vinfo = video_by_id.get(c_vid) if c_vid else None
+            c_img = _safe_http_url(card.get("image_url"))
+            carousel_items.append({
+                "index": idx,
+                "media_type": "video" if c_vid else "image",
+                "thumbnail_url": c_img or (c_vinfo or {}).get("thumbnail_url") or creative_thumbnail,
+                "image_url": c_img,
+                "video_id": c_vid or None,
+                "video_url": (c_vinfo or {}).get("video_url"),
+                "video_duration": (c_vinfo or {}).get("duration"),
+                "embed_url": (c_vinfo or {}).get("embed_url"),
+                "permalink_url": (c_vinfo or {}).get("permalink_url"),
+                "headline": str(card.get("headline") or "").strip(),
+                "description": str(card.get("description") or "").strip(),
+                "link": str(card.get("link") or "") or landing_url,
+            })
+
+    # Primary video / image resolution
+    primary_video_id = (
+        str(video_data.get("video_id") or "").strip()
+        or str(creative.get("video_id") or "").strip()
+        or (feed_assets[0]["video_id"] if len(feed_assets) == 1 and feed_assets[0].get("video_id") else "")
+        or str(story_hint.get("video_id") or "").strip()
+        or None
+    )
+    vinfo = video_by_id.get(primary_video_id) if primary_video_id else None
+
+    primary_image_url = (
+        _resolve_hash(video_data.get("image_hash"))
+        or _safe_http_url(video_data.get("image_url"))
+        or _resolve_hash(link_data.get("image_hash"))
+        or _safe_http_url(link_data.get("image_url") or link_data.get("picture"))
+        or _resolve_hash(photo_data.get("image_hash"))
+        or _safe_http_url(photo_data.get("url"))
+        or creative_image
+        or (feed_assets[0]["image_url"] if len(feed_assets) == 1 and feed_assets[0].get("image_url") else None)
+        or _safe_http_url(story_hint.get("image_url"))
+    )
+
+    if carousel_items:
+        media_type = "carousel"
+        first_card = carousel_items[0]
+        thumbnail_url = first_card.get("thumbnail_url") or primary_image_url or creative_thumbnail
+        image_url = first_card.get("image_url") or primary_image_url or thumbnail_url
+        first_video_card = next((c for c in carousel_items if c.get("media_type") == "video"), None)
+        video_id = primary_video_id or (first_video_card.get("video_id") if first_video_card else None)
+        video_url = (vinfo or {}).get("video_url") or (first_video_card.get("video_url") if first_video_card else None)
+        video_duration = (vinfo or {}).get("duration") or (first_video_card.get("video_duration") if first_video_card else None)
+        embed_url = (vinfo or {}).get("embed_url") or (first_video_card.get("embed_url") if first_video_card else None)
+        permalink_url = (
+            (vinfo or {}).get("permalink_url")
+            or (first_video_card.get("permalink_url") if first_video_card else None)
+            or story_hint.get("permalink_url")
+        )
+    elif primary_video_id or object_type == "VIDEO":
+        media_type = "video"
+        video_id = primary_video_id
+        video_url = (vinfo or {}).get("video_url")
+        video_duration = (vinfo or {}).get("duration")
+        embed_url = (vinfo or {}).get("embed_url")
+        permalink_url = (vinfo or {}).get("permalink_url") or story_hint.get("permalink_url")
+        thumbnail_url = (
+            _resolve_hash(video_data.get("image_hash"))
+            or _safe_http_url(video_data.get("image_url"))
+            or (vinfo or {}).get("thumbnail_url")
+            or creative_thumbnail
+            or primary_image_url
+        )
+        image_url = thumbnail_url
+        if not headline and (vinfo or {}).get("title"):
+            headline = str((vinfo or {}).get("title") or "").strip()
+    elif primary_image_url or creative_thumbnail:
+        media_type = "image"
+        video_id = None
+        video_url = None
+        video_duration = None
+        embed_url = None
+        permalink_url = story_hint.get("permalink_url")
+        image_url = primary_image_url or creative_thumbnail
+        thumbnail_url = image_url or creative_thumbnail
+    else:
+        media_type = "unknown"
+        video_id = None
+        video_url = None
+        video_duration = None
+        embed_url = None
+        permalink_url = story_hint.get("permalink_url")
+        image_url = None
+        thumbnail_url = None
+
+    return {
+        "ad_id": ad_id,
+        "adset_id": adset_id,
+        "account_id": account_id or None,
+        "name": str(ad.get("name") or "").strip() or f"Ad {ad_id}",
+        "status": status or None,
+        "creative_id": creative_id or None,
+        "media_type": media_type,
+        "thumbnail_url": thumbnail_url,
+        "image_url": image_url,
+        "video_id": video_id,
+        "video_url": video_url,
+        "video_duration": video_duration,
+        "embed_url": embed_url,
+        "permalink_url": permalink_url,
+        "preview_shareable_link": preview_shareable_link,
+        "headline": headline,
+        "primary_text": primary_text,
+        "description": description,
+        "cta_type": cta_type,
+        "landing_url": landing_url,
+        "page_id": page_id,
+        "carousel_items": carousel_items,
+    }
+
+
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, max=16), retry=retry_if_exception(_retryable_status_error), reraise=True)
+def list_campaign_ads_media(campaign_id: str, *, ad_account_id: str | None = None) -> dict[str, list[dict]]:
+    """Fetch all non-deleted ads in a campaign with resolved image/video media, grouped by adset_id."""
+    if not _active_token():
+        raise RuntimeError("META_ACCESS_TOKEN is not set.")
+    cid = str(campaign_id or "").strip()
+    if not cid:
+        return {}
+
+    field_candidates = (
+        f"id,name,adset_id,account_id,effective_status,configured_status,status,preview_shareable_link,creative{{{_AD_MEDIA_CREATIVE_FIELDS}}}",
+        f"id,name,adset_id,account_id,effective_status,configured_status,status,creative{{{_AD_MEDIA_CREATIVE_FIELDS_LEAN}}}",
+        "id,name,adset_id,account_id,effective_status,status,creative{id,name,title,body,object_type,image_url,image_hash,thumbnail_url,video_id,object_story_spec}",
+    )
+    raw_ads: list[dict] = []
+    last_err: Exception | None = None
+    for fields in field_candidates:
+        try:
+            raw_ads = _list_graph_edge_all(f"{cid}/ads", {"fields": fields, "limit": 100}, max_pages=5)
+            last_err = None
+            break
+        except MetaRateLimitError:
+            raise
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+
+    # Exclude deleted ads, keep active/paused/campaign_paused/adset_paused/etc.
+    ads: list[dict] = []
+    for row in raw_ads:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        eff = str(row.get("effective_status") or "").upper()
+        cfg = str(row.get("configured_status") or "").upper()
+        if eff == "DELETED" or cfg == "DELETED":
+            continue
+        ads.append(row)
+
+    if not ads:
+        return {}
+
+    # Stage A: expand any creatives that came back with only an ID
+    bare_creative_ids: list[str] = []
+    for ad in ads:
+        cr = ad.get("creative") if isinstance(ad.get("creative"), dict) else {}
+        cr_id = str(cr.get("id") or "").strip()
+        if cr_id and not any(
+            cr.get(k) for k in ("object_story_spec", "asset_feed_spec", "image_url", "thumbnail_url", "video_id", "image_hash")
+        ):
+            bare_creative_ids.append(cr_id)
+    if bare_creative_ids:
+        expanded = _fetch_highres_creatives_map(bare_creative_ids)
+        for ad in ads:
+            cr = ad.get("creative") if isinstance(ad.get("creative"), dict) else {}
+            cr_id = str(cr.get("id") or "").strip()
+            if cr_id in expanded:
+                ad["creative"] = {**cr, **expanded[cr_id]}
+
+    # Collect all hashes, video IDs, page IDs, low-res creatives, and story fallbacks
+    image_hashes: set[str] = set()
+    video_ids: set[str] = set()
+    page_ids: list[str] = []
+    lowres_creative_ids: list[str] = []
+    story_ids_to_probe: list[str] = []
+    resolved_account_id = str(ad_account_id or "").strip().removeprefix("act_")
+
+    for ad in ads:
+        if not resolved_account_id and ad.get("account_id"):
+            resolved_account_id = str(ad.get("account_id")).strip().removeprefix("act_")
+        cr = ad.get("creative") if isinstance(ad.get("creative"), dict) else {}
+        cr_id = str(cr.get("id") or "").strip()
+        hashes, vids, has_direct_img = _collect_creative_asset_refs(cr)
+        image_hashes.update(hashes)
+        video_ids.update(vids)
+        pid = _extract_story_page_id(cr)
+        if pid:
+            page_ids.append(pid)
+        if cr_id and cr_id not in bare_creative_ids and not hashes and not has_direct_img:
+            lowres_creative_ids.append(cr_id)
+        story_id = str(cr.get("effective_object_story_id") or cr.get("object_story_id") or "").strip()
+        if story_id and not cr.get("object_story_spec") and not cr.get("asset_feed_spec") and not vids:
+            story_ids_to_probe.append(story_id)
+
+    # Stage B: resolve images, videos, high-res thumbnails, and boosted story hints in parallel
+    image_url_by_hash: dict[str, str] = {}
+    video_by_id: dict[str, dict] = {}
+    highres_creatives: dict[str, dict] = {}
+    story_hints: dict[str, dict] = {}
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        img_fut = executor.submit(copy_context().run, _fetch_ad_images_map, resolved_account_id, sorted(image_hashes)) if image_hashes else None
+        vid_fut = executor.submit(copy_context().run, _fetch_video_details_map, sorted(video_ids), page_ids=page_ids) if video_ids else None
+        cr_fut = executor.submit(copy_context().run, _fetch_highres_creatives_map, lowres_creative_ids) if lowres_creative_ids else None
+        story_futs = {
+            sid: executor.submit(copy_context().run, _fetch_story_media_hint, sid)
+            for sid in list(dict.fromkeys(story_ids_to_probe))[:10]
+        }
+
+        if img_fut:
+            try:
+                image_url_by_hash = img_fut.result() or {}
+            except Exception:
+                image_url_by_hash = {}
+        if vid_fut:
+            try:
+                video_by_id = vid_fut.result() or {}
+            except Exception:
+                video_by_id = {}
+        if cr_fut:
+            try:
+                highres_creatives = cr_fut.result() or {}
+            except Exception:
+                highres_creatives = {}
+        for sid, fut in story_futs.items():
+            try:
+                hint = fut.result()
+                if hint:
+                    story_hints[sid] = hint
+            except Exception:
+                pass
+
+    # Merge any upgraded high-res creatives (and resolve any newly discovered hashes/videos)
+    extra_hashes: set[str] = set()
+    extra_vids: set[str] = set()
+    for ad in ads:
+        cr = ad.get("creative") if isinstance(ad.get("creative"), dict) else {}
+        cr_id = str(cr.get("id") or "").strip()
+        if cr_id in highres_creatives:
+            merged_cr = {**cr, **highres_creatives[cr_id]}
+            ad["creative"] = merged_cr
+            h_set, v_set, _ = _collect_creative_asset_refs(merged_cr)
+            extra_hashes.update(h_set - set(image_url_by_hash.keys()))
+            extra_vids.update(v_set - set(video_by_id.keys()))
+    for hint in story_hints.values():
+        if hint.get("video_id") and hint["video_id"] not in video_by_id:
+            extra_vids.add(str(hint["video_id"]))
+        for card in (hint.get("carousel_items") or []):
+            if card.get("video_id") and card["video_id"] not in video_by_id:
+                extra_vids.add(str(card["video_id"]))
+
+    if extra_hashes:
+        image_url_by_hash.update(_fetch_ad_images_map(resolved_account_id, sorted(extra_hashes)))
+    if extra_vids:
+        video_by_id.update(_fetch_video_details_map(sorted(extra_vids), page_ids=page_ids))
+
+    # Group by adset_id and sort cleanly (ACTIVE first)
+    grouped: dict[str, list[dict]] = {}
+    for ad in ads:
+        item = _build_ad_media_item(
+            ad,
+            image_url_by_hash=image_url_by_hash,
+            video_by_id=video_by_id,
+            story_hints=story_hints,
+        )
+        adset_key = item.get("adset_id") or "__unassigned__"
+        grouped.setdefault(adset_key, []).append(item)
+
+    for items in grouped.values():
+        items.sort(key=lambda row: (_ad_status_rank(row.get("status")), str(row.get("name") or "").casefold(), str(row.get("ad_id") or "")))
+
+    return grouped
+
+
+def _fetch_ad_preview_iframe(ad_id: str, ad_format: str | None = None) -> tuple[str | None, str | None]:
+    aid = str(ad_id or "").strip()
+    if not aid:
+        return None, None
+    preferred = str(ad_format or "").strip().upper()
+    formats: list[str] = []
+    if preferred in _ALLOWED_AD_PREVIEW_FORMATS:
+        formats.append(preferred)
+    for fmt in ("MOBILE_FEED_STANDARD", "DESKTOP_FEED_STANDARD", "INSTAGRAM_STANDARD"):
+        if fmt not in formats:
+            formats.append(fmt)
+    for fmt in formats:
+        try:
+            res = _get(f"{aid}/previews", {"ad_format": fmt})
+            rows = (res or {}).get("data") or []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                iframe_url = _extract_safe_facebook_iframe_url(row.get("body"))
+                if iframe_url:
+                    return iframe_url, fmt
+        except MetaRateLimitError:
+            break
+        except Exception:
+            continue
+    return None, None
+
+
+def get_ad_media_playback(
+    ad_id: str,
+    *,
+    video_id: str | None = None,
+    page_id: str | None = None,
+    ad_format: str | None = None,
+) -> dict:
+    """Resolve fresh playable video source and official Meta ad preview iframe for one ad."""
+    if not _active_token():
+        raise RuntimeError("META_ACCESS_TOKEN is not set.")
+    aid = str(ad_id or "").strip()
+    if not aid:
+        raise RuntimeError("Missing ad_id.")
+
+    vid = str(video_id or "").strip() or None
+    pid = str(page_id or "").strip() or None
+    shareable_link: str | None = None
+
+    # Discover video_id / page_id / shareable preview link if needed
+    try:
+        ad_res = _get(
+            aid,
+            {
+                "fields": (
+                    "id,preview_shareable_link,"
+                    "creative{id,video_id,object_story_id,effective_object_story_id,object_story_spec,asset_feed_spec}"
+                )
+            },
+        )
+        if isinstance(ad_res, dict):
+            shareable_link = _safe_http_url(ad_res.get("preview_shareable_link"))
+            cr = ad_res.get("creative") if isinstance(ad_res.get("creative"), dict) else {}
+            if not pid:
+                pid = _extract_story_page_id(cr)
+            if not vid:
+                _, vids, _ = _collect_creative_asset_refs(cr)
+                if vids:
+                    vid = next(iter(vids))
+            if not vid:
+                story_id = str(cr.get("effective_object_story_id") or cr.get("object_story_id") or "").strip()
+                if story_id:
+                    hint = _fetch_story_media_hint(story_id)
+                    if hint and hint.get("video_id"):
+                        vid = str(hint["video_id"])
+    except Exception:
+        pass
+
+    video_info: dict | None = None
+    preview_iframe_url: str | None = None
+    used_format: str | None = None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        vid_fut = (
+            executor.submit(
+                copy_context().run,
+                _fetch_video_details_map,
+                [vid],
+                page_ids=[pid] if pid else None,
+            )
+            if vid
+            else None
+        )
+        prev_fut = executor.submit(copy_context().run, _fetch_ad_preview_iframe, aid, ad_format)
+
+        if vid_fut:
+            try:
+                vmap = vid_fut.result() or {}
+                video_info = vmap.get(vid)
+            except Exception:
+                video_info = None
+        try:
+            preview_iframe_url, used_format = prev_fut.result()
+        except Exception:
+            preview_iframe_url, used_format = None, None
+
+    return {
+        "ad_id": aid,
+        "video_id": vid,
+        "video_url": (video_info or {}).get("video_url"),
+        "poster_url": (video_info or {}).get("thumbnail_url"),
+        "duration": (video_info or {}).get("duration"),
+        "preview_iframe_url": preview_iframe_url,
+        "embed_url": (video_info or {}).get("embed_url"),
+        "permalink_url": (video_info or {}).get("permalink_url"),
+        "preview_shareable_link": shareable_link,
+        "ad_format": used_format,
+    }
