@@ -3,20 +3,23 @@ from __future__ import annotations
 import hmac
 import os
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.social_agent import meta, repository as repo, service, shopify
+from app.social_agent import delivery, meta, repository as repo, service, shopify
 from app.social_agent.openai_agents import image_generator_status
 from app.social_agent.settings import validate_pipeline
 from app.system_health_routes import _get_admin
 from app.worker_loops import worker_loops_enabled, worker_loops_state
+from app.social_agent import sendo_routes, sendo_connection
 
 
 router = APIRouter(prefix="/api/social-agent", tags=["social-agent"])
+router.include_router(sendo_routes.router)
+router.include_router(sendo_connection.router)
 
 
 def _require_admin(request: Request) -> dict[str, Any]:
@@ -67,11 +70,68 @@ class ManualReviewBody(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+class HandoffBody(StoreBody):
+    expected_updated_at: str = Field(min_length=1)
+    confirm: bool = False
+
+
+class ReceiptBody(HandoffBody):
+    platform: Literal["facebook", "instagram"]
+    permalink: str = Field(min_length=1, max_length=2048)
+
+
 def _store_post(post_id: str, store: str) -> dict[str, Any]:
     post = repo.get_post(post_id)
     if not post or repo.canonical_store(post.get("store")) != repo.canonical_store(store):
         raise HTTPException(status_code=404, detail="Post not found for this store")
     return post
+
+
+@router.get("/recovery")
+def get_recovery_queue(request: Request, response: Response, store: str, offset: int = Query(0, ge=0),
+                       limit: int = Query(25, ge=1, le=50), group: Literal["delivery", "review"] | None = None):
+    _require_admin(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"data": repo.recovery_queue(store, offset, limit, group)}
+
+
+@router.get("/instagram-recovery")
+def instagram_recovery_status(request: Request, response: Response, store: str):
+    _require_admin(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"data": repo.db.get_app_setting(repo.canonical_store(store), repo.INSTAGRAM_RECOVERY_KEY)}
+
+
+def _apply_handoff(post_id, body, operation, *args):
+    post = _store_post(post_id, body.store)
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation is required.")
+    if post["updated_at"] != body.expected_updated_at:
+        raise HTTPException(status_code=409, detail="The post changed. Reopen it to see the latest delivery receipts.")
+    try:
+        result = operation(post, *args)
+        return {"data": {**result, "publish_caption": service._caption(result)}}
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/posts/{post_id}/handoff")
+def start_handoff(request: Request, post_id: str, body: HandoffBody):
+    _require_admin(request)
+    return _apply_handoff(post_id, body, delivery.start_handoff)
+
+
+@router.post("/posts/{post_id}/handoff-receipt")
+def confirm_handoff_receipt(request: Request, post_id: str, body: ReceiptBody):
+    admin = _require_admin(request)
+    actor = str(admin.get("sub") or admin.get("email") or "administrator")
+    return _apply_handoff(post_id, body, delivery.record_receipt, body.platform, body.permalink, actor)
+
+
+@router.post("/posts/{post_id}/handoff-release")
+def release_handoff(request: Request, post_id: str, body: HandoffBody):
+    _require_admin(request)
+    return _apply_handoff(post_id, body, delivery.release_handoff)
 
 
 @router.get("/posts/{post_id}/review")

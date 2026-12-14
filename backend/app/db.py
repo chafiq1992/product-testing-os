@@ -205,6 +205,16 @@ class CampaignMapping(Base):
 
 Index('ix_campaign_mappings_store_key', CampaignMapping.store, CampaignMapping.campaign_key)
 
+class ClosedCollectionMapping(Base):
+    """The prior association used to resolve clicks that convert after a remap."""
+    __tablename__ = "closed_collection_mappings"
+
+    mapping_key = Column(String, primary_key=True)
+    started_at = Column(DateTime, primary_key=True)
+    collection_id = Column(String, nullable=False)
+    ended_at = Column(DateTime, nullable=False)
+
+
 # Ensure new tables are created when module is imported (includes newly added tables)
 Base.metadata.create_all(engine)
 
@@ -985,15 +995,59 @@ def get_latest_bulk_analysis_job(store: str | None) -> dict | None:
         return None
 
 
+def _close_collection_mapping(session, item: CampaignMapping, ended_at: datetime):
+    if item.kind == "collection":
+        session.add(ClosedCollectionMapping(
+            mapping_key=item.pk, collection_id=item.target_id,
+            started_at=item.updated_at, ended_at=ended_at,
+        ))
+
+
+def collection_mapping_periods(store: str | None, campaign_key: str, collection_id: str) -> list[tuple[str | None, str | None]]:
+    pk = _mk_pk(store, campaign_key)
+    with SessionLocal() as session:
+        all_closed = session.query(ClosedCollectionMapping).filter_by(
+            mapping_key=pk,
+        ).order_by(ClosedCollectionMapping.started_at).all()
+        current = session.get(CampaignMapping, pk)
+        current_cid = current.target_id if (current and current.kind == "collection") else None
+
+        timeline: list[tuple[str, str | None, str | None]] = [
+            (p.collection_id, p.started_at.isoformat() + "Z", p.ended_at.isoformat() + "Z")
+            for p in all_closed
+        ]
+        if current_cid:
+            timeline.append((current_cid, current.updated_at.isoformat() + "Z", None))
+        if not timeline:
+            return []
+
+        # Collapse consecutive periods for the same collection (e.g. if a campaign was
+        # temporarily cleared or switched to Product and mapped back with no other collection
+        # in between), and open the lower bound of the earliest collection so orders that
+        # happened before the mapping was first saved still appear.
+        merged: list[tuple[str, str | None, str | None]] = []
+        for cid, start, end in timeline:
+            if merged and merged[-1][0] == cid:
+                merged[-1] = (cid, merged[-1][1], end)
+            else:
+                merged.append((cid, start, end))
+
+        first_cid, _first_start, first_end = merged[0]
+        merged[0] = (first_cid, None, first_end)
+        return [(start, end) for cid, start, end in merged if cid == collection_id]
+
+
 def upsert_campaign_mapping(store: str | None, campaign_key: str, kind: str, target_id: str) -> dict:
     with SessionLocal() as session:
         pk = _mk_pk(store, campaign_key)
-        item = session.get(CampaignMapping, pk)
-        if item:
+        item = session.get(CampaignMapping, pk, with_for_update=True)
+        if item and (item.kind, item.target_id) != (kind, target_id):
+            changed_at = _now()
+            _close_collection_mapping(session, item, changed_at)
             item.kind = kind
             item.target_id = target_id
-            item.updated_at = _now()
-        else:
+            item.updated_at = changed_at
+        elif not item:
             item = CampaignMapping(pk=pk, store=store, campaign_key=campaign_key, kind=kind, target_id=target_id, updated_at=_now())
             session.add(item)
         session.commit()
@@ -1003,9 +1057,10 @@ def upsert_campaign_mapping(store: str | None, campaign_key: str, kind: str, tar
 def delete_campaign_mapping(store: str | None, campaign_key: str) -> bool:
     with SessionLocal() as session:
         pk = _mk_pk(store, campaign_key)
-        item = session.get(CampaignMapping, pk)
+        item = session.get(CampaignMapping, pk, with_for_update=True)
         if not item:
             return False
+        _close_collection_mapping(session, item, _now())
         session.delete(item)
         session.commit()
         return True

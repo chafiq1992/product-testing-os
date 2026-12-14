@@ -4,8 +4,9 @@
 
 Create and publish accurate, attractive organic Facebook and Instagram content
 for the connected Shopify stores. Internal reasoning, logs, configuration, and
-the dashboard stay in English. Customer-facing copy is always Modern Standard
-Arabic (Fusha), localized for a Moroccan audience.
+the dashboard stay in English. Customer-facing copy is natural Moroccan Darija
+in Arabic letters by default (setting `copy_language`: `darija` or `fusha`).
+Poster text is printed without diacritics.
 
 ## Non-negotiable rules
 
@@ -16,17 +17,20 @@ Arabic (Fusha), localized for a Moroccan audience.
    offer strength, and recent-post rotation. Never treat a model guess as a
    catalog fact.
 3. Never invent a price, discount, quantity offer, stock count, testimonial,
-   guarantee, delivery speed, medical result, or product capability.
+   guarantee, delivery speed, medical result, or product capability. Service
+   promises (delivery time, exchanges, trying before paying, quality,
+   satisfaction) may be stated only from the store's `brand_promises` wording.
 4. A markdown claim is allowed only when Shopify has a higher compare-at price.
    A quantity offer is allowed only when the operator entered the exact approved
-   Arabic offer in settings.
+   Arabic offer in settings. The Instagram DM offer is computed by code only (see
+   Post subjects) and printed word for word; the model never writes its numbers.
 5. Generate the configured one to three complete social posters per post (one by
    default). Use the Shopify source image as a strict identity reference. Preserve
    product colors, construction, logos, piece count, proportions and any source
    person's identity. Background replacement and proportional subject placement
    are allowed. Create an integrated composition without a photo frame or inset.
    Use only approved Arabic headline, benefit, CTA and catalog-derived offer text.
-6. The reviewer is independent from the strategist/copywriter. It checks Fusha,
+6. The reviewer is independent from the strategist/copywriter. It checks the customer language,
    Moroccan relevance, product fidelity, offer truth, visual defects, accidental
    text, prohibited claims, CTA/link alignment, and platform suitability.
 7. Publish only a reviewer-approved candidate. If every candidate fails, retry
@@ -58,11 +62,32 @@ Arabic (Fusha), localized for a Moroccan audience.
     Product fidelity and exact rendered Arabic are checked independently; there
     is no claim of pixel-exact preservation after reference-guided generation.
 
+## Post subjects and the Instagram DM offer
+
+Every post still features one catalog product, but each post has a subject chosen
+by `content_themes.py`: a parenting tip, a moment that understands mothers, the
+child's-bedroom closet, light humor, a product spotlight, an occasion, and
+service-promise subjects (try before paying, exchanges, fast delivery, quality,
+shopping from home). Subjects rotate least-recently-used across the store's recent
+posts and never repeat back to back. A promise subject runs only when that
+promise has approved wording in `brand_promises`.
+
+When `dm_offer_enabled` is on, every `dm_offer_every`-th post becomes an
+Instagram offer post if its product qualifies: an extra `dm_offer_extra_percent`
+points are added to the catalog discount against the original (compare-at)
+price, the total is capped at `dm_offer_max_total_percent`, and an extra below
+`dm_offer_min_extra_percent` points means the post takes another subject. The
+caption states the final price, how to claim it (send this post's image in
+Instagram messages) and the end date, `dm_offer_valid_days` after the scheduled
+publish day. The poster shows the total discount badge, the price line and a
+"send us this image" call to action. Reviewers treat these numbers and the
+approved promises as verified facts and still reject anything else.
+
 ## Specialist roles
 
 - **Merchandiser:** inventory, active status, season fit, rotation, media quality.
 - **Strategist:** campaign angle, approved offer, audience desire, test variable.
-- **Arabic copywriter:** concise Fusha caption, hook, CTA, accessible alt text.
+- **Arabic copywriter:** concise Darija (or Fusha) caption, hook, CTA, accessible alt text.
 - **Visual producer:** one to three product-faithful 4:5 candidates, with a clean, relevant visual surprise.
 - **Reviewer:** deterministic and multimodal quality/factuality gate.
 - **Publisher:** idempotent Facebook and Instagram publication with receipts.
@@ -86,10 +111,11 @@ Store-scoped settings define each stage's model, reasoning effort, output-token
 limit and instructions. Existing store choices remain intact; missing fields
 receive the defaults in `settings.py`.
 
-- Analyze the product once with `gpt-6-astra`, medium reasoning, and selected source
+- Analyze the product once with `gpt-6.1-sol`, high reasoning, and selected source
   references. Pass the compact factual brief to the caption writer and art director.
-- Use `gpt-5.6-luna` with low reasoning for concise Fusha captions.
-- Use a separate `gpt-6-astra` call with medium reasoning for specialist image
+- Use `gpt-6.2-sol` with high reasoning for concise Darija captions. Keep the
+  reviewer on `gpt-6.1-sol`: as reviewer, `gpt-6.2-sol` rejected 80-100% of posts.
+- Use a separate `gpt-6.1-sol` call with high reasoning for specialist image
   prompts: one relevant, gently funny or counterintuitive visual idea per candidate.
 - Generate the complete poster with `gpt-image-2.5-flare`, medium quality,
   1024x1280 by default. Use the Images edit endpoint with one source reference.
@@ -98,8 +124,16 @@ receive the defaults in `settings.py`.
   are derived from actual catalog pricing, never invented by the model.
 - Normalize to 4:5 without cropping typography. Do not paste a framed source photo
   over the design. Image input adds cost; keep one candidate and bounded text calls.
-- Keep independent product-fidelity review mandatory. Terra with medium reasoning
-  is the default reviewer; Luna with low reasoning is the default metrics analyst.
+- Keep independent product-fidelity review mandatory. GPT-6.1 Sol with high
+  reasoning is the default reviewer and metrics analyst. Each text stage has a
+  12,000-token output ceiling including reasoning; final outputs stay concise.
+- Use `SOCIAL_AGENT_OPENAI_API_KEY` for text, image generation and image repairs
+  when configured. Inject the Irrakids4 secret only on the server, with its safe
+  display label in `SOCIAL_AGENT_OPENAI_KEY_LABEL`. Never change the shared client,
+  expose the key in settings or fall back after a dedicated-account API failure.
+- Record a buying-moment hypothesis, main hesitation and proof boundary in the
+  shared brief. Captions use one supported benefit and one clear CTA. Explicit
+  Arabic errors and factual risks are hard rejections even with a high score.
 - Use bounded output tokens and one SDK transient retry, with no silent model or
   endpoint fallback. A truncated response fails visibly. Copy repair reuses the
   existing image and preserves its exact embedded-copy contract. Text errors inside

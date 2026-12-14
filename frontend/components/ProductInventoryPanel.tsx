@@ -5,8 +5,9 @@ import { X } from 'lucide-react'
 
 type Inventory = { sizes: string[], colors: string[], matrix: Record<string, Record<string, number>>, total_available: number }
 
-export default function ProductInventoryPanel({ productId, data, loading, anchor, onClose }: {
+export default function ProductInventoryPanel({ productId, data, loading, anchor, onClose, onZeroInventory }: {
   productId: string, data?: Inventory, loading: boolean, anchor: HTMLElement, onClose: () => void,
+  onZeroInventory?: () => void,
 }) {
   const panel = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<{ top: number, left: number, maxHeight: number } | null>(null)
@@ -84,5 +85,10 @@ export default function ProductInventoryPanel({ productId, data, loading, anchor
         </table>
       </div>
     </>}
+    {onZeroInventory && <div className="shrink-0 border-t border-slate-200 px-4 py-3">
+      <button type="button" onClick={onZeroInventory} disabled={loading || !data?.sizes.length}
+        className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50">Set on-hand inventory to 0</button>
+      <p className="mt-1.5 text-[11px] text-slate-500">All variants and locations. A confirmation is required.</p>
+    </div>}
   </div>
 }

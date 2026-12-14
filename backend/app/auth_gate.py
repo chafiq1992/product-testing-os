@@ -1,20 +1,20 @@
 """Application-wide authentication gate.
 
 Until this module existed only a handful of routers checked a login (system
-health, social agent, ad launcher, the confirmation team). Every other API —
-Shopify stores, Meta ad accounts, profit costs, prompts, campaigns — answered
+health, social agent, ad launcher, the confirmation team). Every other API â€”
+Shopify stores, Meta ad accounts, profit costs, prompts, campaigns â€” answered
 anonymously. This gate closes that without inventing a new user system; it only
 enforces the logins the app already has:
 
-* **Operator** — either credential set that already exists in the environment:
+* **Operator** â€” either credential set that already exists in the environment:
   ``PRODUCT_TESTING_USERNAME``/``PRODUCT_TESTING_PASSWORD`` (the shared login of
   the earlier whole-app gate, commit d12a904) or any ``SYSTEM_ADMIN_USERS``
   entry. Carried by the HttpOnly ``ptos_auth`` cookie, or by the existing
   system-admin bearer token (``Authorization``/``X-System-Admin-Token``) that the
   System Health, Social Agent and Ad Launcher pages already send.
-* **Wholesale vendor** — ``/api/wholesale/login`` already verified the vendor
+* **Wholesale vendor** â€” ``/api/wholesale/login`` already verified the vendor
   password but issued nothing; it now also sets the ``ptos_vendor`` cookie. A
-  vendor reaches only its own ``/api/wholesale/vendors/{id}/…`` routes, the
+  vendor reaches only its own ``/api/wholesale/vendors/{id}/â€¦`` routes, the
   wholesale upload/analyze helpers and chat (as itself).
 
 Routes that already carry their own verified credential pass straight through:
@@ -23,7 +23,7 @@ the confirmation team (per-handler tokens), the social-agent scheduler tick
 
 Only API-shaped prefixes are gated. The static Next.js export, ``/uploads``
 (Meta and Shopify fetch creatives from there by URL), ``/health`` and
-``/legal`` stay public — none of them return data the API guards.
+``/legal`` stay public â€” none of them return data the API guards.
 
 Kill switch: ``PTO_AUTH_GATE=off`` disables enforcement without a rebuild.
 """
@@ -187,6 +187,7 @@ WORKSPACE_ROUTES: tuple[tuple[str, re.Pattern, str, tuple[str, ...]], ...] = tup
         # Per-store records in this app's database.
         ("GET", r"^/api/campaign_mappings$", "query", _BOTH),
         ("POST", r"^/api/campaign_mappings$", "body", _MANAGER),
+        ("DELETE", r"^/api/campaign_mappings$", "query", _MANAGER),
         ("GET", r"^/api/campaign_meta$", "query", _MANAGER),
         ("GET", r"^/api/campaign_meta/[^/]+$", "query", _MANAGER),
         ("POST", r"^/api/campaign_meta$", "body", _MANAGER),
@@ -214,6 +215,7 @@ WORKSPACE_ROUTES: tuple[tuple[str, re.Pattern, str, tuple[str, ...]], ...] = tup
         ("POST", r"^/api/shopify/orders_count_by_collection$", "body", _MANAGER),
         ("POST", r"^/api/ads-management/bundle$", "body", _MANAGER),
         ("POST", r"^/api/ads-management/shopify-hydrate$", "body", _MANAGER),
+        ("POST", r"^/api/ads-management/product-delivery-issues$", "body", _MANAGER),
         ("POST", r"^/api/ads-management/utm-orders/warm$", "body", _MANAGER),
     )
 )
@@ -625,6 +627,9 @@ class AuthGateMiddleware:
         method = scope.get("method", "GET").upper() if scope["type"] == "http" else "WEBSOCKET"
         path = scope.get("path") or "/"
         kind = classify(path)
+        # Approved Sendo media authenticates its short-lived image capability in the handler.
+        if method == "GET" and re.fullmatch(r"/api/social-agent/sendo/media/[a-f0-9]{32}/[A-Za-z0-9_-]{43}\.jpg", path):
+            kind = "self"
         headers = _headers(scope)
         sendo_chat = kind == "chat" and (
             headers.get("x-chat-provider") == "sendo" or _query(scope).get("provider") == ["sendo"]

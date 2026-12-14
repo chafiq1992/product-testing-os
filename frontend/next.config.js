@@ -8,3 +8,5 @@ const nextConfig = {
   trailingSlash: true,
 };
 module.exports = nextConfig;
+
+module.exports.experimental = { ...module.exports.experimental, cpus: 2 };

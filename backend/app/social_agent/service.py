@@ -9,15 +9,20 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.shopify_store_registry import configured_store_labels
-from app.social_agent import meta, repository as repo, shopify
+from app.social_agent import content_themes
+from app.social_agent import delivery, meta, repository as repo, shopify
 from app.social_agent.openai_agents import (
     analyze_learning,
+    animation_to_mp4,
     create_strategy,
     data_url_bytes,
+    generate_animation,
     generate_candidate,
     image_generator_status,
+    openai_connection_status,
     repair_strategy,
     repair_candidate,
+    review_animation,
     review_candidate,
 )
 
@@ -165,11 +170,9 @@ def _create_scheduled_run(
         return existing
     config = repo.get_config(store_name)
     target = len(scheduled)
-    preview = catalog_preview(
-        store_name,
-        limit=max(15, target * int(config.get("max_review_attempts") or 3)),
-    )
-    products = preview.get("products") or []
+    # Rank a wide slice of the catalog so the batch can mix product families.
+    preview = catalog_preview(store_name, limit=50)
+    products = shopify.diversify(preview.get("products") or [], target)
     if len(products) < target:
         raise RuntimeError(f"Only {len(products)} eligible active product(s) meet the inventory and media rules")
     selected = products[:target]
@@ -292,6 +295,46 @@ def _candidate_file_name(post_id: str, candidate: int, mime_type: str) -> str:
     return f"social-{post_id[:8]}-{digest}-v{candidate}{ext}"
 
 
+def _animation_due(store: str | None, config: dict[str, Any], post_id: str) -> bool:
+    """One in every animated_every approved posts gets an animated version (0 keeps it off)."""
+    every = int(config.get("animated_every") or 0)
+    if every < 2:
+        return False
+    selected = [
+        next((asset for asset in item.get("assets") or [] if asset.get("selected")), None)
+        for item in repo.list_posts(store, limit=40) if item.get("id") != post_id
+    ]
+    approved = [asset for asset in selected if asset]
+    since = next((index for index, asset in enumerate(approved) if asset.get("animation")), len(approved))
+    return since >= every - 1
+
+
+def _animate(store: str | None, product: dict[str, Any], strategy: dict[str, Any], winner: dict[str, Any],
+             config: dict[str, Any], post_id: str) -> dict[str, Any]:
+    """Animate the approved poster, review its frames and host it as an MP4. A failure keeps the still post."""
+    record: dict[str, Any] = {"model": config.get("animated_image_model"),
+                              "frame_count": config.get("animated_frame_count"),
+                              "created_at": repo.utcnow().isoformat() + "Z"}
+    try:
+        gif = generate_animation(product, strategy, winner["data_url"], config)
+        review = review_animation(product, strategy, gif, config, int(winner["candidate"]))
+        record["review"] = review
+        if review.get("decision") != "approve":
+            return {**record, "status": "rejected"}
+        video = animation_to_mp4(gif, int(config.get("animated_video_seconds") or 6))
+        digest = hashlib.sha1(f"{post_id}:{winner['candidate']}:animated".encode("utf-8")).hexdigest()[:10]
+        uploaded = shopify.upload_file_bytes(
+            store, filename=f"social-{post_id[:8]}-{digest}-animated.mp4", content=video, mime_type="video/mp4",
+            alt_text=strategy.get("alt_text_ar") or product.get("title") or "Product", content_type="VIDEO",
+            timeout_seconds=300,
+        )
+        if not uploaded or not uploaded.get("url"):
+            raise RuntimeError("Shopify did not return a hosted video URL.")
+        return {**record, "status": "approved", "video": uploaded, "seconds": int(config.get("animated_video_seconds") or 6)}
+    except Exception as error:
+        return {**record, "status": "failed", "error": _safe_error(error)}
+
+
 def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, Any]:
     run = repo.get_run(run_id)
     if not run:
@@ -343,11 +386,17 @@ def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, 
     if not post:
         raise RuntimeError("Could not create or recover the social post job")
     attempt_number = int(post.get("attempts") or 0) + 1
+    generated: dict[int, str] = {}
+    reviewed: list[dict[str, Any]] = []
     try:
         previous_strategy = (retry_post or {}).get("strategy") or {}
         previous_review = (retry_post or {}).get("review") or {}
         history = list(previous_review.get("attempt_history") or [])
-        if previous_strategy.get("source_product_id") == product.get("id") and previous_strategy.get("image_copy"):
+        # A printed headline the reviewer found illogical cannot be fixed by repairing
+        # the image or the caption, so that retry starts from a new strategy.
+        headline_rejected = bool(previous_review.get("headline_logic_errors"))
+        if (previous_strategy.get("source_product_id") == product.get("id") and previous_strategy.get("image_copy")
+                and not headline_rejected):
             strategy = dict(previous_strategy)
             if previous_review.get("decision") == "reject":
                 correction = json.dumps({key: previous_review.get(key) for key in (
@@ -360,22 +409,42 @@ def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, 
                 ]
         else:
             learning = repo.get_learning(run.get("store"))
-            strategy = create_strategy(product, config, learning, slot=str(run.get("slot")), position=position)
+            # Rotate post subjects (and the Instagram offer) across this store's recent posts.
+            recent = [item for item in repo.list_posts(run.get("store"), limit=40) if item.get("id") != post["id"]]
+            recent_themes = [(item.get("strategy") or {}).get("theme") for item in recent]
+            subject = content_themes.choose(recent_themes, product, config, scheduled)
+            # Recent headlines and hooks, so new copy does not repeat their wording.
+            recent_copy = [
+                {"theme": s.get("theme"), "headline": s.get("image_headline_ar"), "hook": str(s.get("hook_ar") or "")[:140]}
+                for s in ((item.get("strategy") or {}) for item in recent[:8])
+                if s.get("image_headline_ar") or s.get("hook_ar")
+            ]
+            if headline_rejected:
+                recent_copy.insert(0, {
+                    "headline": previous_strategy.get("image_headline_ar"),
+                    "rejected_because": list(previous_review.get("headline_logic_errors") or [])[:3],
+                })
+            strategy = create_strategy(product, config, learning, slot=str(run.get("slot")), position=position,
+                                       subject=subject, recent_copy=recent_copy)
         strategy["source_product_id"] = product.get("id")
         repo.update_post(post["id"], strategy=strategy, attempts=attempt_number, review=None, assets=[])
         directions = list(strategy.get("visual_directions") or [])
         wanted = int(config.get("creative_variants") or 1)
         while len(directions) < wanted:
             directions.append(f"Alternative premium product-first composition {len(directions) + 1}")
-        generated: dict[int, str] = {}
+        generation_errors = []
         with ThreadPoolExecutor(max_workers=min(3, wanted)) as pool:
             futures = {
                 pool.submit(generate_candidate, product, strategy, directions[index], index + 1, config): index + 1
                 for index in range(wanted)
             }
             for future in as_completed(futures):
-                generated[futures[future]] = future.result()
-        reviewed: list[dict[str, Any]] = []
+                try:
+                    generated[futures[future]] = future.result()
+                except Exception as error:
+                    generation_errors.append(error)
+        if not generated:
+            raise generation_errors[0]
         with ThreadPoolExecutor(max_workers=min(3, len(generated))) as pool:
             futures = {
                 pool.submit(review_candidate, product, strategy, data_url, config, number): (number, data_url)
@@ -396,6 +465,7 @@ def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, 
                     if not ((item.get("review") or {}).get("visual_errors") or [])
                     and not ((item.get("review") or {}).get("source_product_differences") or [])
                     and not ((item.get("review") or {}).get("image_text_errors") or [])
+                    and not ((item.get("review") or {}).get("headline_logic_errors") or [])
                 ),
                 None,
             )
@@ -418,7 +488,9 @@ def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, 
         if not approved and reviewed and attempt_number < max_attempts:
             candidate = reviewed[0]
             findings = candidate.get("review") or {}
-            if any(findings.get(key) for key in ("source_product_differences", "visual_errors", "image_text_errors")):
+            # An image repair keeps the printed copy, so it cannot fix an illogical headline.
+            if (any(findings.get(key) for key in ("source_product_differences", "visual_errors", "image_text_errors"))
+                    and not findings.get("headline_logic_errors")):
                 attempt_number += 1
                 repo.update_post(post["id"], attempts=attempt_number)
                 try:
@@ -456,12 +528,17 @@ def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, 
                     run.get("store"), filename=_candidate_file_name(post["id"], int(item["candidate"]), mime),
                     content=raw, mime_type=mime, alt_text=strategy.get("alt_text_ar") or product.get("title") or "Product",
                 )
+                if not uploaded or not uploaded.get("url"):
+                    raise RuntimeError("Shopify did not return a hosted image URL.")
             assets.append({
                 "candidate": item["candidate"], "selected": int(item["candidate"]) == winner_number,
                 "direction": directions[int(item["candidate"]) - 1], "review": item.get("review"),
                 "copy_repaired": bool(item.get("copy_repaired")), "image_repaired": bool(item.get("image_repaired")), "shopify": uploaded,
                 "image_generator": image_generator_status(config),
             })
+        if _animation_due(run.get("store"), config, post["id"]):
+            winner_asset = next(asset for asset in assets if asset["selected"])
+            winner_asset["animation"] = _animate(run.get("store"), product, strategy, approved[0], config, post["id"])
         winner_review = dict(approved[0].get("review") or {})
         review_summary = {
             **winner_review, "decision": "approve", "selected_candidate": winner_number, "attempt_history": history,
@@ -471,7 +548,18 @@ def prepare_one(run_id: str, *, manual_post_id: str | None = None) -> dict[str, 
         post = repo.update_post(post["id"], status=status, assets=assets, review=review_summary)
         return {"run": repo.refresh_run_progress(run_id), "post": post}
     except Exception as error:
-        post = repo.update_post(post["id"], status="needs_review" if manual_post_id else "failed", error=_safe_error(error), attempts=attempt_number)
+        # Keep the actual generated creative if a later review or upload fails.
+        # The administrator can inspect and recover it without regenerating it.
+        if generated:
+            findings = {item["candidate"]: item for item in reviewed}
+            retained = [{"candidate": n, "selected": False,
+                         "draft_data_url": findings.get(n, {}).get("data_url", url),
+                         "review": findings.get(n, {}).get("review", {})} for n, url in sorted(generated.items())]
+            post = repo.update_post(post["id"], status="needs_review", assets=retained,
+                                    error=_safe_error(error), attempts=attempt_number)
+        else:
+            post = repo.update_post(post["id"], status="needs_review" if manual_post_id else "failed",
+                                    error=_safe_error(error), attempts=attempt_number)
         repo.refresh_run_progress(run_id)
         raise
 
@@ -534,58 +622,82 @@ def publish_post(post_id: str, *, force: bool = False, claimed: bool = False, re
     post = repo.get_post(post_id)
     if not post:
         raise RuntimeError("Social post not found")
+    if repo.canonical_store(post.get("store")) == "sendo":
+        raise RuntimeError("Use Sendo's human review queue to approve an Instagram post.")
     config = repo.get_config(post.get("store"))
     if not config.get("live_publish") and not force:
         raise RuntimeError("Live publishing is disabled for this store")
-    review = post.get("review") or {}
-    if review.get("decision") != "approve" and not review.get("manual_approval"):
-        raise RuntimeError("The reviewer has not approved this post")
-    selected = next((asset for asset in post.get("assets") or [] if asset.get("selected")), None)
-    image_url = str((((selected or {}).get("shopify") or {}).get("url")) or "")
-    if not image_url:
-        raise RuntimeError("Approved post has no Shopify-hosted image")
-    if review.get("manual_approval") and review["manual_approval"].get("candidate") != (selected or {}).get("candidate"):
-        raise RuntimeError("The selected image does not match the manual approval")
+    image_url = delivery.approved_image(post)
+    # Facebook keeps the still poster; Instagram gets the reviewed animation as a Reel when there is one.
+    video_url = delivery.approved_animation(post)
     if post.get("status") == "published":
         return post
     if not claimed:
-        post = repo.claim_post_action(post_id, {"approved", "preview_ready", "partial", "publish_failed"}, "publishing")
+        post = repo.claim_post_action(post_id, repo.HANDOFF_STATUSES, "publishing", post["updated_at"])
+    if post["status"] != "publishing":
+        raise RuntimeError("This post is already processing in a different delivery workflow.")
     caption = _caption(post)
     alt_text = str((post.get("strategy") or {}).get("alt_text_ar") or (post.get("product") or {}).get("title") or "Product")
+    store = post["store"]
     platforms = dict(post.get("platforms") or {})
+    previous_error = post.get("error") or {}
     errors: dict[str, str] = {}
-    if not (platforms.get("facebook") or {}).get("id"):
+    paused = set()
+    for platform in ("facebook", "instagram"):
+        existing = platforms.get(platform) or {}
+        if existing.get("id"):
+            continue
+        if platform == "instagram" and existing.get("managed_by") == "instagram_worker":
+            errors[platform] = "Background Instagram delivery is already managing this post."
+            paused.add(platform)
+            continue
+        if existing.get("verification_required"):
+            errors[platform] = "Check this destination in Business Suite before sending again."
+            paused.add(platform)
+            continue
         try:
             if not retry_blocked:
-                meta.require_publishing_available(post.get("store"), "facebook")
-            platforms["facebook"] = meta.publish_facebook_image(post.get("store"), image_url=image_url, caption=caption)
-            if not platforms["facebook"].get("id"):
-                raise RuntimeError("Facebook returned no publication ID")
-            meta.clear_publishing_block(post.get("store"), "facebook")
-            repo.update_post(post_id, platforms=platforms)
+                meta.require_publishing_available(store, platform)
         except Exception as error:
-            errors["facebook"] = str(error)[:1200]
-            meta.record_publishing_error(post.get("store"), "facebook", error)
-    if not (platforms.get("instagram") or {}).get("id"):
+            errors[platform] = str(error)[:1200]
+            meta.record_publishing_error(store, platform, error)
+            if meta.is_permission_error(error):
+                paused.add(platform)
+            continue
+
+        # An interrupted final mutation can already be visible on Meta. Record
+        # the intent before sending and the receipt before any further work.
+        platforms[platform] = {"verification_required": True}
+        post = repo.save_delivery_state(post, status="publishing", platforms=platforms, error=previous_error)
         try:
-            if not retry_blocked:
-                meta.require_publishing_available(post.get("store"), "instagram")
-            platforms["instagram"] = meta.publish_instagram_image(post.get("store"), image_url=image_url, caption=caption, alt_text=alt_text)
-            if not platforms["instagram"].get("id"):
-                raise RuntimeError("Instagram returned no publication ID")
-            meta.clear_publishing_block(post.get("store"), "instagram")
-            repo.update_post(post_id, platforms=platforms)
+            if platform == "facebook":
+                receipt = meta.publish_facebook_image(store, image_url=image_url, caption=caption)
+            else:
+                receipt = meta.publish_instagram_image(store, image_url=image_url, caption=caption, alt_text=alt_text,
+                                                       **({"video_url": video_url} if video_url else {}))
+            if not receipt.get("id"):
+                raise meta.PublicationUncertain("Meta returned no publication ID. Check the destination in Business Suite.")
         except Exception as error:
-            errors["instagram"] = str(error)[:1200]
-            meta.record_publishing_error(post.get("store"), "instagram", error)
-    complete = bool((platforms.get("facebook") or {}).get("id") and (platforms.get("instagram") or {}).get("id"))
-    status = "published" if complete else ("partial" if any((p or {}).get("id") for p in platforms.values()) else "publish_failed")
-    attempts = int((post.get("error") or {}).get("publish_attempts") or 0) + 1
-    return repo.update_post(
-        post_id, status=status, platforms=platforms,
-        error=({"platform_errors": errors, "publish_attempts": attempts,
-                "auto_retry_paused": all(meta.is_permission_error(value) for value in errors.values())} if errors else None),
-    ) or post
+            errors[platform] = str(error)[:1200]
+            if isinstance(error, meta.PublicationUncertain):
+                paused.add(platform)
+            else:
+                platforms.pop(platform)
+                if meta.is_permission_error(error):
+                    paused.add(platform)
+            post = repo.save_delivery_state(post, status="publishing", platforms=platforms, error=previous_error)
+            meta.record_publishing_error(store, platform, error)
+        else:
+            platforms[platform] = receipt
+            post = repo.save_delivery_state(post, status="publishing", platforms=platforms, error=previous_error)
+            meta.clear_publishing_block(store, platform)
+
+    complete = all((platforms.get(p) or {}).get("id") for p in ("facebook", "instagram"))
+    status = "published" if complete else ("partial" if any(p.get("id") for p in platforms.values()) else "publish_failed")
+    return repo.save_delivery_state(post, status=status, platforms=platforms, error={
+        "platform_errors": errors, "publish_attempts": int(previous_error.get("publish_attempts") or 0) + 1,
+        "auto_retry_paused": set(errors) == paused,
+    } if errors else None)
 
 
 def publish_due(store: str | None, limit: int = 3) -> list[dict[str, Any]]:
@@ -593,14 +705,25 @@ def publish_due(store: str | None, limit: int = 3) -> list[dict[str, Any]]:
     if not config.get("enabled") or not config.get("live_publish"):
         return []
     results: list[dict[str, Any]] = []
-    for post in repo.claim_due_posts(store, datetime.utcnow(), limit=limit):
+    attempted: list[str] = []
+    for _ in range(limit):
+        due = repo.claim_due_posts(store, datetime.utcnow(), limit=1, exclude=attempted)
+        if not due:
+            break
+        post = due[0]
+        attempted.append(post["id"])
         try:
             results.append(publish_post(post["id"], claimed=True))
         except Exception as error:
-            failed = repo.update_post(post["id"], status="publish_failed", error={**_safe_error(error),
-                "publish_attempts": int((post.get("error") or {}).get("publish_attempts") or 0) + 1})
-            if failed:
+            # Only roll back a claim while no publisher checkpoint has moved.
+            # Otherwise leave the interrupted send available for reconciliation.
+            current = repo.get_post(post["id"])
+            if current and current["status"] == "publishing" and current["updated_at"] == post["updated_at"]:
+                failed = repo.save_delivery_state(current, status="publish_failed", platforms=current["platforms"],
+                    error={**_safe_error(error), "publish_attempts": int((post.get("error") or {}).get("publish_attempts") or 0) + 1})
                 results.append(failed)
+            elif current:
+                results.append({k: current[k] for k in ("id", "status", "platforms")})
     return results
 
 
@@ -642,6 +765,7 @@ def dashboard(store: str | None) -> dict[str, Any]:
     rolling_groups = _rolling_groups(config, local_now.date()) if config.get("schedule_mode") == "rolling" else []
     return {
         "config": config,
+        "text_generator": openai_connection_status(),
         "image_generator": image_generator_status(config),
         "learning": repo.get_learning(store),
         "runs": runs,
@@ -655,6 +779,8 @@ def dashboard(store: str | None) -> dict[str, Any]:
         },
         "scheduler": {
             "endpoint": "/api/social-agent/scheduler/tick",
+            "last_tick_at": (repo.db.get_app_setting(repo.canonical_store(store), repo.SCHEDULER_MARKER_KEY) or {}).get("at"),
+            "instagram_recovery": repo.db.get_app_setting(repo.canonical_store(store), repo.INSTAGRAM_RECOVERY_KEY),
             "secret_configured": bool(os.getenv("SOCIAL_AGENT_SCHEDULER_SECRET", "")),
             "last_analytics": repo.analytics_marker(store),
             "mode": config.get("schedule_mode"),
@@ -670,6 +796,7 @@ def scheduler_tick(store: str | None = None) -> dict[str, Any]:
     output: dict[str, Any] = {"stores": {}, "at": datetime.utcnow().isoformat() + "Z"}
     for store_name in stores:
         config = repo.get_config(store_name)
+        repo.db.set_app_setting(store_name, repo.SCHEDULER_MARKER_KEY, {"at": output["at"]})
         item: dict[str, Any] = {"enabled": bool(config.get("enabled")), "queued": [], "prepared": None, "published": [], "analytics": None}
         output["stores"][store_name] = item
         if not config.get("enabled"):

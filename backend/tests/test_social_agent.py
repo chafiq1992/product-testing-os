@@ -57,6 +57,37 @@ def test_product_ranking_prioritizes_current_season_then_inventory():
     assert [item["id"] for item in ranked] == ["summer-high", "summer-low", "winter-high"]
 
 
+def test_winter_selling_season_runs_november_to_february():
+    from datetime import datetime
+    from app.social_agent.shopify import current_season
+
+    seasons = [current_season(datetime(2026, month, 15)) for month in range(1, 13)]
+    assert seasons == ["winter", "winter", "spring", "spring", "summer", "summer", "summer", "summer",
+                       "autumn", "autumn", "winter", "winter"]
+
+
+def test_winter_ranking_puts_winter_products_first_and_summer_products_last():
+    # Real Irrakids titles. Every product carries several season tags, so tags are ignored.
+    products = [
+        _product("summer-sandals", 900, title="Sparkly Girls' Summer Sandals - Comfy, Stylish & Easy Velcro Closure"),
+        _product("snow-boots", 120, title="Super Cozy Girls' Snow Boots: Faux Fur Lined, Non-Slip Ankle Booties"),
+        _product("sneakers", 400, title="LED Light Up Sneakers for Kids - Fashion and Breathable Casual Running Shoes"),
+        _product("spring-autumn", 300, title="Spring-Autumn Delight: Trendy Fashion Sneakers for Little Ones"),
+        _product("puffer", 30, title="Chic Funnel Neck Zip Up Vest Puffer Coat - Casual Style with Sleeveless Comfort"),
+        _product("used-winter", 500, title="Kids Warm Winter Boots Soft Lining"),
+    ]
+    for product in products:
+        product["tags"] = ["autumn", "summer", "winter"]
+    ranked = rank_products(products, season="winter", minimum_inventory=1, recent_ids={"used-winter"})
+    order = [item["id"] for item in ranked]
+    # Unused in-season by stock, then near-season, then all-year; a winter product used
+    # this week still comes before an unused summer product.
+    assert order == ["snow-boots", "puffer", "spring-autumn", "sneakers", "used-winter", "summer-sandals"]
+    fits = {item["id"]: item["ranking"]["season_fit"] for item in ranked}
+    assert fits == {"snow-boots": "in_season", "puffer": "in_season", "spring-autumn": "near_season",
+                    "sneakers": "all_year", "used-winter": "in_season", "summer-sandals": "off_season"}
+
+
 def test_reviewer_blocks_unapproved_quantity_offer_and_missing_link():
     product = {
         "url": "https://shop.example/products/item",

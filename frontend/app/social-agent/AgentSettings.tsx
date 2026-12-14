@@ -3,13 +3,13 @@
 import { type SocialAgentConfig, type SocialAgentStage } from '@/lib/api'
 
 const stages: {id: SocialAgentStage; title: string; description: string}[] = [
-  {id:'analyzer', title:'1. Product analyzer', description:'Reads catalog facts and reference photos. Astra with medium reasoning creates the shared product brief.'},
-  {id:'copy', title:'2. Post text generation', description:'Turns the shared brief into warm, concise Arabic copy. Luna keeps this focused writing step economical.'},
-  {id:'image_prompt', title:'3. Image prompt specialist', description:'Astra designs a product-relevant visual surprise: clean composition, gentle humor and a clear reason to stop scrolling.'},
+  {id:'analyzer', title:'1. Product analyzer', description:'Reads catalog facts and reference photos, separates evidence from audience hypotheses, and creates the shared product brief.'},
+  {id:'copy', title:'2. Post text generation', description:'Turns the shared brief into specific, natural Arabic copy with one verified benefit and a clear next step.'},
+  {id:'image_prompt', title:'3. Image prompt specialist', description:'Designs a product-relevant visual surprise with a clear composition, exact Arabic text and reference-preservation instructions.'},
   {id:'reviewer', title:'5. Independent reviewer', description:'Checks the finished image and caption against the source product. Fidelity and factuality checks remain mandatory.'},
   {id:'learning', title:'6. Performance analyst', description:'Uses measured reach, engagement and clicks to suggest the next controlled experiment.'},
 ]
-const models = ['gpt-6-astra','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna']
+const models = ['gpt-6.2-sol','gpt-6.1-sol','gpt-6-astra','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna']
 const input = 'mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-normal text-slate-900'
 const label = 'text-sm font-medium text-slate-700'
 
@@ -30,7 +30,7 @@ export default function AgentSettings({config, onChange, disabled}: {
     </section>
   }
   return <fieldset disabled={disabled} className="space-y-5 disabled:opacity-60">
-    <div className="rounded-2xl border border-fuchsia-200 bg-fuchsia-50 p-5"><h2 className="text-xl font-bold text-slate-950">Creative team settings</h2><p className="mt-2 text-sm leading-6 text-slate-600">Settings are saved for this store and apply to new generation attempts. Product analysis → caption → image prompt → image → independent review. Save changes using the button below.</p></div>
+    <div className="rounded-2xl border border-fuchsia-200 bg-fuchsia-50 p-5"><h2 className="text-xl font-bold text-slate-950">Creative team settings</h2><p className="mt-2 text-sm leading-6 text-slate-600">Settings are saved for this store and apply to new generation attempts. Product analysis → caption → image prompt → image → independent review. Defaults use GPT-6.2 Sol for analysis, copy, image prompts and learning, and GPT-6.1 Sol for independent review (high reasoning). Image rendering uses the selected image model. Save changes using the button below.</p></div>
     {stages.slice(0,3).map(stageCard)}
     <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <h3 className="text-lg font-bold text-slate-950">4. Image generation</h3><p className="mt-1 text-sm text-slate-500">Flare designs the complete post from your product reference: integrated product, bold Arabic typography and a relevant visual surprise. Medium quality balances detail and cost. Every result is reviewed for product accuracy and text quality.</p>
@@ -45,11 +45,25 @@ export default function AgentSettings({config, onChange, disabled}: {
         </>:<label className={label}>Gemini model<select className={input} value={config.gemini_image_model} onChange={e=>set('gemini_image_model',e.target.value as SocialAgentConfig['gemini_image_model'])}><option value="gemini-3.1-flash-image">Nano Banana 2</option><option value="gemini-3.1-flash-lite-image">Nano Banana 2 Lite</option><option value="gemini-3-pro-image">Nano Banana Pro</option></select></label>}
       </div>
       <div className="mt-5 rounded-xl border border-fuchsia-100 bg-fuchsia-50/50 p-4">
-        <h4 className="font-semibold text-slate-950">Arabic text and overlays</h4><p className="mt-1 text-sm text-slate-500">A short headline, one benefit, and an optional offer badge. The copywriter prepares the words; the image specialist designs their placement.</p>
-        <div className="mt-4 grid gap-4 md:grid-cols-3">
+        <h4 className="font-semibold text-slate-950">Arabic copy, language and overlays</h4><p className="mt-1 text-sm text-slate-500">A short headline, one benefit, and an optional offer badge. The copywriter prepares the words; the image specialist designs their placement.</p>
+        <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+          <label className={label}>Copy language<select className={input} value={config.copy_language||'darija'} onChange={e=>set('copy_language',e.target.value as 'darija'|'fusha')}><option value="darija">Moroccan Darija (Arabic)</option><option value="fusha">Modern Standard Arabic (Fusha)</option></select><span className="mt-1 block text-xs text-slate-400">Applies to captions, headlines and offer copy.</span></label>
           <label className={label}>On-image text<select className={input} value={config.image_text_mode} onChange={e=>set('image_text_mode',e.target.value as SocialAgentConfig['image_text_mode'])}><option value="headline_benefit">Headline + benefit</option><option value="headline">Headline only</option><option value="none">No text or overlays</option></select></label>
           <label className={label}>Offer badge<select className={input} disabled={config.image_text_mode==='none'} value={config.image_badge_mode} onChange={e=>set('image_badge_mode',e.target.value as SocialAgentConfig['image_badge_mode'])}><option value="price">Actual product price</option><option value="discount">Verified discount only</option><option value="none">No offer badge</option></select><span className="mt-1 block text-xs text-slate-400">Omitted when catalog evidence is missing.</span></label>
           <label className={label}>Short Arabic CTA<input className={input} dir="rtl" lang="ar" maxLength={24} disabled={config.image_text_mode==='none'} value={config.image_cta_ar} onChange={e=>set('image_cta_ar',e.target.value)}/><span className="mt-1 block text-xs text-slate-400">Leave blank to omit the CTA.</span></label>
+          <label className={label}>Follow-us sticker<input className={input} dir="auto" maxLength={40} disabled={config.image_text_mode==='none'} value={config.image_follow_cta??''} onChange={e=>set('image_follow_cta',e.target.value)} placeholder="تابعونا لأحسن العروض"/><span className="mt-1 block text-xs text-slate-400">Arabic or French; leave blank to omit.</span></label>
+        </div>
+      </div>
+      <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+        <h4 className="font-semibold text-slate-950">Animated Instagram Reels (GIF preview)</h4><p className="mt-1 text-sm text-slate-500">Turns selected approved posters into short animated Reels on Instagram. Requires GPT Image 2.6 GIF preview access on the OpenAI account; if unavailable, the still post publishes normally.</p>
+        <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+          <label className={label}>Animate frequency<select className={input} value={config.animated_every??0} onChange={e=>set('animated_every',Number(e.target.value))}><option value={0}>Off · still PNG only</option>{[2,3,4,5,6,7,8,9,10].map(n=><option key={n} value={n}>1 in every {n} approved posts</option>)}</select></label>
+          {(config.animated_every??0)>0&&<>
+            <label className={label}>Animation model<select className={input} value={config.animated_image_model||'gpt-image-2.6-flare'} onChange={e=>set('animated_image_model',e.target.value as 'gpt-image-2.6-flare'|'gpt-image-2.6-sunburst')}><option value="gpt-image-2.6-flare">GPT Image 2.6 Flare</option><option value="gpt-image-2.6-sunburst">GPT Image 2.6 Sunburst</option></select></label>
+            <label className={label}>Frames<input className={input} type="number" min={2} max={16} value={config.animated_frame_count??8} onChange={e=>set('animated_frame_count',Math.trunc(Number(e.target.value)||8))}/></label>
+            <label className={label}>Frame duration (ms)<input className={input} type="number" min={60} max={1000} step={10} value={config.animated_frame_ms??250} onChange={e=>set('animated_frame_ms',Math.trunc(Number(e.target.value)||250))}/></label>
+            <label className={label}>Reel length (seconds)<input className={input} type="number" min={3} max={15} value={config.animated_video_seconds??6} onChange={e=>set('animated_video_seconds',Math.trunc(Number(e.target.value)||6))}/></label>
+          </>}
         </div>
       </div>
       <label className={`${label} mt-5 block`}>Image renderer instructions<textarea className={`${input} min-h-28 leading-6`} maxLength={8000} value={config.image_instructions} onChange={e=>set('image_instructions',e.target.value)}/></label>
@@ -66,7 +80,7 @@ export default function AgentSettings({config, onChange, disabled}: {
       </div>
       <label className={`${label} mt-5 block`}>Default hashtags<textarea className={input} value={config.hashtags.join(' ')} onChange={e=>set('hashtags',e.target.value.split(/\s+/))} dir="rtl" lang="ar"/></label>
       <label className={`${label} mt-5 block`}>Shared cost and efficiency instructions<textarea className={`${input} min-h-28 leading-6`} maxLength={8000} value={config.cost_instructions} onChange={e=>set('cost_instructions',e.target.value)}/></label>
-      <p className="mt-3 text-xs text-slate-500">Customer copy: Modern Standard Arabic for Morocco. Internal analysis: English. Final output: PNG, 4:5, with your selected overlays. Image editing includes one product-reference input. Models require access through the server&apos;s OpenAI account.</p>
+      <p className="mt-3 text-xs text-slate-500">Customer copy: Moroccan Darija (Arabic script) or Modern Standard Arabic. Internal analysis: English. Final output: PNG, 4:5 (or animated Reel when enabled), with your selected overlays. Image editing includes one product-reference input. Models require access through the server&apos;s OpenAI account.</p>
     </section>
   </fieldset>
 }

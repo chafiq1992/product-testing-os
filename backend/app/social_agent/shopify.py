@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from datetime import datetime
 from typing import Any
 
 import requests
 
+from app.social_agent import content_themes
 from app.social_agent.shopify_transport import _gql_store
 from app import db
 
@@ -89,22 +91,44 @@ def _strip_html(value: str) -> str:
 
 
 def current_season(now: datetime | None = None) -> str:
-    month = (now or datetime.utcnow()).month
-    if month in (12, 1, 2):
-        return "winter"
-    if month in (3, 4, 5):
-        return "spring"
-    if month in (6, 7, 8, 9):
-        return "summer"
-    return "autumn"
+    """The Moroccan selling season (winter = November to February), shared with post copy."""
+    return content_themes.selling_season(now or datetime.utcnow())
 
 
-SEASON_WORDS = {
-    "summer": ("summer", "été", "ete", "صيف", "sandale", "maillot", "short", "léger", "leger"),
-    "winter": ("winter", "hiver", "شتاء", "manteau", "pull", "chaud", "botte", "polaire"),
-    "spring": ("spring", "printemps", "ربيع", "mi-saison", "léger", "leger"),
-    "autumn": ("autumn", "fall", "automne", "خريف", "mi-saison", "veste"),
+# Season signals read from a product's title (or, without one, its description).
+# Tags are ignored: in this catalog most products carry several season tags at once.
+SEASON_PATTERNS = {
+    "winter": re.compile(
+        r"\b(winter|hiver|snow|puffer|quilted|padded|fleece|plush|fur|faux[- ]fur|wool(?:len)?|cashmere|velvet|"
+        r"corduroy|thermal|warm|coats?|boots?|booties|sweaters?|sweatshirts?|hood(?:ed|ie|ies)?|cardigans?|jackets?|cozy|"
+        r"manteau|doudoune|polaire|chaud|bottes?)\b|شتاء|شتوي", re.IGNORECASE),
+    "summer": re.compile(
+        r"\b(summer|été|ete|sandals?|sandales?|flip[- ]?flops?|slides|swim\w*|beach|sun ?hats?|shorts|"
+        r"tank tops?|maillot)\b|صيف|صيفي", re.IGNORECASE),
+    "autumn": re.compile(r"\b(autumn|fall|automne|mi-saison)\b|خريف", re.IGNORECASE),
+    "spring": re.compile(r"\b(spring|printemps)\b|ربيع", re.IGNORECASE),
 }
+NEAR_SEASONS = {"winter": {"autumn"}, "autumn": {"winter"}, "spring": {"autumn", "summer"}, "summer": {"spring"}}
+OPPOSITE_SEASONS = {"winter": {"summer"}, "summer": {"winter"}, "autumn": {"summer"}, "spring": {"winter"}}
+
+
+def product_seasons(product: dict[str, Any]) -> set[str]:
+    def found(text: str) -> set[str]:
+        return {season for season, pattern in SEASON_PATTERNS.items() if pattern.search(text)}
+    return found(str(product.get("title") or "")) or found(str(product.get("description") or "")[:400])
+
+
+def season_fit(product: dict[str, Any], season: str) -> tuple[float, str]:
+    """How well a product suits the selling season: in season, near, all-year, or off season."""
+    seasons = product_seasons(product)
+    off = bool(seasons & OPPOSITE_SEASONS.get(season, set()))
+    if season in seasons:
+        return (0.6, "all_season") if off else (1.0, "in_season")
+    if off:
+        return 0.05, "off_season"
+    if seasons & NEAR_SEASONS.get(season, set()):
+        return 0.7, "near_season"
+    return (0.3, "other_season") if seasons else (0.45, "all_year")
 
 
 def _normalize_product(node: dict[str, Any]) -> dict[str, Any]:
@@ -215,19 +239,9 @@ def rank_products(
         and bool(p.get("url"))
     ]
     max_inventory = max([int(p.get("inventory") or 0) for p in eligible] or [1])
-    words = SEASON_WORDS.get(season, ())
     ranked: list[dict[str, Any]] = []
     for product in eligible:
-        searchable = " ".join([
-            str(product.get("title") or ""), str(product.get("product_type") or ""),
-            " ".join(str(x) for x in product.get("tags") or []), str(product.get("description") or "")[:600],
-        ]).lower()
-        season_hits = sum(1 for word in words if word in searchable)
-        explicit_other = max(
-            [sum(1 for word in values if word in searchable) for key, values in SEASON_WORDS.items() if key != season]
-            or [0]
-        )
-        season_score = 1.0 if season_hits else (0.45 if not explicit_other else 0.05)
+        season_score, season_fit_label = season_fit(product, season)
         inventory_score = math.log1p(int(product.get("inventory") or 0)) / math.log1p(max_inventory)
         media_score = min(1.0, 0.55 + len(product.get("images") or []) * 0.1 + (0.15 if product.get("videos") else 0))
         offer_score = 1.0 if int(product.get("discount_percent") or 0) > 0 else 0.35
@@ -237,21 +251,65 @@ def rank_products(
         item["ranking"] = {
             "score": round(score * 100, 1), "season": season,
             "inventory_score": round(inventory_score * 100, 1),
-            "season_score": round(season_score * 100, 1),
+            "season_score": round(season_score * 100, 1), "season_fit": season_fit_label,
             "media_score": round(media_score * 100, 1),
             "rotation_score": round(rotation_score * 100, 1),
         }
         ranked.append(item)
-    # Rotate products already used this week to the back. Within each rotation
-    # bucket, prefer current-season suitability and then inventory from highest
-    # to lowest, using the composite quality score only as a tie-breaker.
+    # Off-season products (summer sandals in winter) come last, even after products
+    # already used this week. Among the rest, rotate this week's products to the
+    # back, then prefer in-season over near-season over all-year products, then
+    # inventory, using the composite quality score only as a tie-breaker.
     ranked.sort(key=lambda p: (
+        float((p.get("ranking") or {}).get("season_score") or 0) >= 45,
         float((p.get("ranking") or {}).get("rotation_score") or 0),
         float((p.get("ranking") or {}).get("season_score") or 0),
         int(p.get("inventory") or 0),
         float((p.get("ranking") or {}).get("score") or 0),
     ), reverse=True)
     return ranked
+
+
+# Product families, first match wins. Winter-first ranking put boots in 30 of 44
+# posts on 30 Nov-2 Dec 2026, so each batch caps how many come from one family.
+PRODUCT_GROUPS = (
+    ("footwear", re.compile(r"\b(shoes?|sneakers?|sandals?|boots?|booties|slippers?|clogs?|trainers?|loafers?|"
+                            r"espadrilles?)\b", re.IGNORECASE)),
+    ("set", re.compile(r"\b(sets?|outfits?|pieces?|tracksuits?|jumpsuits?|overalls?|rompers?)\b", re.IGNORECASE)),
+    ("dress", re.compile(r"\b(dress|dresses|gowns?|skirts?)\b", re.IGNORECASE)),
+    ("sleepwear", re.compile(r"\b(pajamas?|pyjamas?|sleepwear|nightgowns?|onesies?)\b", re.IGNORECASE)),
+    ("outerwear", re.compile(r"\b(jackets?|coats?|vests?|puffers?|parkas?|blazers?|cardigans?|ponchos?)\b",
+                             re.IGNORECASE)),
+    ("bag", re.compile(r"\b(backpacks?|bags?|handbags?|schoolbags?)\b", re.IGNORECASE)),
+    ("accessory", re.compile(r"\b(hats?|caps?|beanies?|gloves?|mittens?|scarf|scarves|socks?|belts?)\b", re.IGNORECASE)),
+)
+
+
+def product_group(product: dict[str, Any]) -> str:
+    text = f"{product.get('title') or ''} {product.get('product_type') or ''}"
+    return next((name for name, pattern in PRODUCT_GROUPS if pattern.search(text)), "other")
+
+
+def diversify(ranked: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    """Keep the ranking order but take at most ~40% of a batch from one product family.
+
+    Only products that suit the season are picked for variety; off-season products
+    fill a batch only when the season's products run out.
+    """
+    per_group = max(1, round(count * 0.4))
+    chosen: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for product in ranked:
+        if len(chosen) >= count:
+            break
+        group = product_group(product)
+        if float((product.get("ranking") or {}).get("season_score") or 0) >= 45 and counts.get(group, 0) < per_group:
+            chosen.append(product)
+            counts[group] = counts.get(group, 0) + 1
+    picked = {id(product) for product in chosen}
+    rest = [product for product in ranked if id(product) not in picked]
+    fill = rest[:max(0, count - len(chosen))]
+    return chosen + fill + rest[len(fill):]
 
 
 def upload_file_bytes(

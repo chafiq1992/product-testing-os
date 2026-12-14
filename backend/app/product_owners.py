@@ -33,7 +33,7 @@ router = APIRouter(prefix="/api/product-owners", tags=["product-owners"])
 
 OWNERS = ("chafiq", "nour", "adil")
 # Vendor codes compared without case, spaces or punctuation ("AD-IL" == "adil").
-VENDOR_OWNERS = {"nr": "nour", "chf": "chafiq", "adil": "adil"}
+VENDOR_OWNERS = {"nr": "nour", "chf": "chafiq", "ad": "adil", "adil": "adil"}
 MAX_PRODUCTS = 1000
 _VENDOR_TTL_S = 60
 _vendor_cache: dict[tuple[str, str], tuple[float, Optional[str]]] = {}

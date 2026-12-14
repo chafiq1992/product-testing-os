@@ -21,8 +21,14 @@ import {
   profitCampaignCardDelete,
   profitCostsList,
   profitCostsUpsert,
+  shopifyProductCostsRead,
+  type ShopifyProductUnitCost,
   type ProfitCampaignCard,
 } from "@/lib/api"
+
+type ProductCosts = { product_cost?: number | null; service_delivery_cost?: number | null }
+type LiveCost = { status: ShopifyProductUnitCost['status'] | 'loading' | 'unavailable'; product_cost: number | null; store?: string; error?: string }
+function normalizedCostStore(value: string) { return value === 'nouralibas' ? 'irrakids' : value.trim().toLowerCase() }
 
 function fmtMad(v: number) {
   const n = Number(v || 0)
@@ -158,7 +164,22 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
   const [mappings, setMappings] = useState<Record<string, { kind: "product" | "collection"; id: string }>>({})
   const [productBriefs, setProductBriefs] = useState<Record<string, { image?: string | null }>>({})
   const [savedByCampaign, setSavedByCampaign] = useState<Record<string, ProfitCampaignCard>>({})
-  const [costsByProduct, setCostsByProduct] = useState<Record<string, { product_cost?: number | null; service_delivery_cost?: number | null }>>({})
+  const [costsByProduct, setCostsByProduct] = useState<Record<string, ProductCosts>>({})
+  const costsRef = useRef<Record<string, ProductCosts>>({})
+  const [liveCosts, setLiveCosts] = useState<Record<string, LiveCost>>({})
+  const liveCostsRef = useRef<Record<string, LiveCost>>({})
+  const verifiedCostStores = useRef<Record<string, string>>({})
+  const costEdits = useRef<Record<string, number>>({})
+  const productCostDirty = useRef<Record<string, boolean>>({})
+  const serviceCostDirty = useRef<Record<string, boolean>>({})
+  const costFocused = useRef<Record<string, boolean>>({})
+  const costWrites = useRef<Record<string, boolean>>({})
+  const [costSaving, setCostSaving] = useState<Record<string, boolean>>({})
+  const [costErrors, setCostErrors] = useState<Record<string, string>>({})
+  const shopifyReadSeq = useRef(0)
+  const currentStore = useRef(store)
+  currentStore.current = store
+  const liveShopifyCosts = !embedded && ['irrakids', 'irranova'].includes(normalizedCostStore(store))
 
   // Merge behavior (same concept as ads-management)
   const [selectedKeys, setSelectedKeys] = useState<Record<string, boolean>>(() => {
@@ -280,21 +301,113 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
     return { range: { start, end } }
   }
 
-  function productIdForCampaign(c: MetaCampaignRow): string | null {
+  function productIdForCampaign(c: MetaCampaignRow, resolvedMappings = mappings): string | null {
     const cid = String(c.campaign_id || "").trim()
     const name = String(c.name || "").trim()
     const fromMap =
-      cid && mappings[cid] && mappings[cid].kind === "product"
-        ? mappings[cid].id
-        : name && mappings[name] && mappings[name].kind === "product"
-          ? mappings[name].id
+      cid && resolvedMappings[cid] && resolvedMappings[cid].kind === "product"
+        ? resolvedMappings[cid].id
+        : name && resolvedMappings[name] && resolvedMappings[name].kind === "product"
+          ? resolvedMappings[name].id
           : null
     if (fromMap && /^\d+$/.test(fromMap)) return fromMap
     return extractNumericId(name)
   }
 
+  function applyCosts(pid: string, patch: ProductCosts) {
+    costsRef.current[pid] = { ...(costsRef.current[pid] || {}), ...patch }
+    setCostsByProduct(previous => ({ ...previous, [pid]: { ...(previous[pid] || {}), ...patch } }))
+  }
+
+  function applyLiveCost(pid: string, info: LiveCost) {
+    liveCostsRef.current[pid] = info
+    if(info.store) verifiedCostStores.current[pid] = info.store
+    else delete verifiedCostStores.current[pid]
+    setLiveCosts(previous => ({ ...previous, [pid]: info }))
+    applyCosts(pid, { product_cost: info.status === 'uniform' ? info.product_cost : null })
+  }
+
+  function canCalculateWithCost(pid: string | null) {
+    if(!liveShopifyCosts) return true
+    const info = pid ? liveCostsRef.current[pid] : undefined
+    return !!pid && info?.status === 'uniform' && info.product_cost != null && !productCostDirty.current[pid] && !costWrites.current[pid]
+  }
+
+  async function refreshShopifyCosts(ids: string[], loadToken?: number) {
+    if(!liveShopifyCosts || !ids.length) return
+    const seq = ++shopifyReadSeq.current
+    const targetStore = store
+    const versions = { ...costEdits.current }
+    const protectedInput = (pid: string) => productCostDirty.current[pid] || costFocused.current[pid] || costWrites.current[pid] || (costEdits.current[pid] || 0) !== (versions[pid] || 0)
+    const currentRequest = () => seq === shopifyReadSeq.current && currentStore.current === targetStore && (loadToken == null || loadToken === loadSeq.current)
+    for(const pid of ids) {
+      if(!protectedInput(pid) && (!liveCostsRef.current[pid] || liveCostsRef.current[pid].store !== normalizedCostStore(targetStore))) applyLiveCost(pid, {status:'loading',product_cost:null})
+    }
+    try {
+      const result = await shopifyProductCostsRead({ store: normalizedCostStore(targetStore), product_ids: ids })
+      if(!currentRequest()) return
+      for(const pid of ids) {
+        const info = result.data[pid]
+        const verified = info && info.product_id === pid && info.store === normalizedCostStore(targetStore)
+        if(verified) verifiedCostStores.current[pid] = info.store
+        if(protectedInput(pid)) continue
+        if(verified) applyLiveCost(pid, info)
+        else applyLiveCost(pid, {status:'unavailable',product_cost:null,error:result.errors.find(item=>item.product_id===pid)?.error || 'Product cost not found in this Shopify store.'})
+      }
+    } catch(err) {
+      if(!currentRequest()) return
+      for(const pid of ids) if(!protectedInput(pid)) applyLiveCost(pid, {status:'unavailable',product_cost:null,error:err instanceof Error ? err.message : 'Shopify cost request failed'})
+    }
+  }
+
+  function updateCost(pid: string, field: keyof ProductCosts, value: string) {
+    costEdits.current[pid] = (costEdits.current[pid] || 0) + 1
+    if(field === 'product_cost') productCostDirty.current[pid] = true
+    else serviceCostDirty.current[pid] = true
+    applyCosts(pid, { [field]: value.trim() === '' ? null : Number(value) })
+    setCostErrors(previous => ({ ...previous, [pid]: '' }))
+  }
+
+  async function saveProductCost(pid: string, raw: string) {
+    if(!productCostDirty.current[pid] || costWrites.current[pid]) return
+    const value = Number(raw)
+    if(!raw.trim() || !Number.isFinite(value) || value <= 0) {
+      setCostErrors(previous => ({ ...previous, [pid]: 'Enter a cost greater than zero.' }))
+      return
+    }
+    const targetStore = liveShopifyCosts ? verifiedCostStores.current[pid] : store
+    if(!targetStore) {
+      setCostErrors(previous => ({ ...previous, [pid]: 'Refresh to verify this product’s Shopify store before saving.' }))
+      return
+    }
+    const version = costEdits.current[pid] || 0
+    const contextStore = store
+    costWrites.current[pid] = true
+    setCostSaving(previous => ({ ...previous, [pid]: true }))
+    try {
+      const result = await profitCostsUpsert({product_id:pid,product_cost:value,store:targetStore})
+      if(result.error) throw new Error(result.error)
+      if(currentStore.current === contextStore && version === (costEdits.current[pid] || 0)) {
+        productCostDirty.current[pid] = false
+        const savedValue = result.data?.product_cost ?? value
+        if(liveShopifyCosts) applyLiveCost(pid,{status:'uniform',product_cost:savedValue,store:targetStore})
+        else applyCosts(pid,{product_cost:savedValue})
+      }
+      window.dispatchEvent(new CustomEvent('ptos-product-cost-updated',{detail:{store:targetStore,product_id:pid}}))
+    } catch(err) {
+      if(currentStore.current === contextStore) setCostErrors(previous=>({...previous,[pid]:err instanceof Error ? err.message : 'Save failed'}))
+    } finally {
+      if(currentStore.current === contextStore) {
+        costWrites.current[pid] = false
+        setCostSaving(previous=>({...previous,[pid]:false}))
+      }
+    }
+  }
+
   async function loadList() {
     const token = ++loadSeq.current
+    const targetStore = store
+    const editVersions = { ...costEdits.current }
     setLoading(true)
     setError(undefined)
     try {
@@ -325,11 +438,13 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
       }
 
       // Load mappings (for product id resolution)
+      let freshMappings: Record<string, { kind: 'product' | 'collection'; id: string }> = {}
       try {
         const mres = await campaignMappingsList(store)
         if (token !== loadSeq.current) return
-        setMappings((((mres as any)?.data || {}) as any) || {})
-      } catch {}
+        freshMappings = mres?.data || {}
+        setMappings(freshMappings)
+      } catch { setMappings({}) }
 
       // Load saved calculations for this store+ad_account
       try {
@@ -340,26 +455,33 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
         setSavedByCampaign({})
       }
 
-      // Load costs
+      // Local settings still own service fees. Product costs for these stores
+      // come only from Shopify, even when the live value is explicitly null.
       try {
         const cres = await profitCostsList(store)
-        if (token !== loadSeq.current) return
-        setCostsByProduct((((cres as any)?.data || {}) as any) || {})
-      } catch {
-        setCostsByProduct({})
-      }
+        if (token !== loadSeq.current || currentStore.current !== targetStore) return
+        for(const [pid, entry] of Object.entries(cres.data || {})) {
+          if(costFocused.current[pid] || costWrites.current[pid] || (costEdits.current[pid] || 0) !== (editVersions[pid] || 0)) continue
+          const patch: ProductCosts = {}
+          if(!serviceCostDirty.current[pid]) patch.service_delivery_cost = entry.service_delivery_cost
+          if(!liveShopifyCosts && !productCostDirty.current[pid]) patch.product_cost = entry.product_cost
+          applyCosts(pid,patch)
+        }
+      } catch {}
 
       // Load product images only
       const ids: string[] = []
       const seen: Record<string, true> = {}
       for (const r of rows) {
-        const pid = productIdForCampaign(r)
+        const pid = productIdForCampaign(r, freshMappings)
         if (pid && !seen[pid]) {
           seen[pid] = true
           ids.push(pid)
         }
       }
       if (ids.length) {
+        await refreshShopifyCosts(ids, token)
+        if(token !== loadSeq.current || currentStore.current !== targetStore) return
         try {
           const pb = await shopifyProductsBrief({ ids, store })
           if (token !== loadSeq.current) return
@@ -377,6 +499,19 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
       if (token === loadSeq.current) setLoading(false)
     }
   }
+
+  useEffect(() => {
+    ++shopifyReadSeq.current
+    productCostDirty.current = {}
+    serviceCostDirty.current = {}
+    costFocused.current = {}
+    costEdits.current = {}
+    costWrites.current = {}
+    verifiedCostStores.current = {}
+    costsRef.current = {}
+    liveCostsRef.current = {}
+    setCostsByProduct({}); setLiveCosts({}); setCostSaving({}); setCostErrors({})
+  }, [store, embedded])
 
   useEffect(() => {
     const { start, end } = computeRange("last_7d_incl_today")
@@ -436,6 +571,24 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store, adAccount, datePreset, customStart, customEnd])
 
+  const liveProductIdsKey = useMemo(() => [...new Set(campaigns.map(row=>productIdForCampaign(row)).filter((id): id is string=>!!id))].sort().join(','), [campaigns,mappings])
+  useEffect(() => {
+    if(!liveShopifyCosts || !liveProductIdsKey) return
+    const refresh = () => { if(!loading && document.visibilityState === 'visible') void refreshShopifyCosts(liveProductIdsKey.split(',')) }
+    const timer = window.setInterval(refresh,60000)
+    window.addEventListener('focus',refresh)
+    document.addEventListener('visibilitychange',refresh)
+    window.addEventListener('ptos-product-cost-updated',refresh)
+    return () => {
+      ++shopifyReadSeq.current
+      window.clearInterval(timer)
+      window.removeEventListener('focus',refresh)
+      document.removeEventListener('visibilitychange',refresh)
+      window.removeEventListener('ptos-product-cost-updated',refresh)
+    }
+  }, [liveProductIdsKey,liveShopifyCosts,store,loading])
+  useEffect(() => () => { ++loadSeq.current; ++shopifyReadSeq.current }, [])
+
   // Keep merged pairs adjacent
   const sortedCampaigns = useMemo(() => {
     const arr = (campaigns || []).slice().sort((a, b) => Number(b.spend || 0) - Number(a.spend || 0))
@@ -477,6 +630,8 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
   async function calculateFor(ids: string[], range: { start: string; end: string }, force?: boolean) {
     const uniq = Array.from(new Set(ids.filter(Boolean)))
     if (!uniq.length) return
+    if(liveShopifyCosts && uniq.some(cid => !canCalculateWithCost(productIdForCampaign(campaigns.find(row=>String(row.campaign_id)===cid) || {} as MetaCampaignRow)))) throw new Error('Load a uniform Shopify cost or save a product cost before calculating.')
+    const targetStore = store
     setRowBusy((prev) => {
       const next = { ...prev }
       for (const id of uniq) next[id] = true
@@ -492,7 +647,7 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
         const data = res?.data
         if (data?.campaign_id) nextSaved[String(data.campaign_id)] = data
       }
-      setSavedByCampaign((prev) => ({ ...prev, ...nextSaved }))
+      if(currentStore.current === targetStore) setSavedByCampaign((prev) => ({ ...prev, ...nextSaved }))
     } finally {
       setRowBusy((prev) => {
         const next = { ...prev }
@@ -694,18 +849,18 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
                       : 0)
 
                   const saved = savedByCampaign[cid]
-                  const pid = saved?.product?.id || productIdForCampaign(c)
+                  const pid = productIdForCampaign(c) || saved?.product?.id
                   const img = pid ? (productBriefs as any)[pid]?.image : null
                   const costs = pid ? (costsByProduct[pid] || {}) : {}
-                  const productCost = Number((costs as any).product_cost ?? (saved?.costs?.product_cost ?? 0) ?? 0)
+                  const productCost = liveShopifyCosts ? Number(costs.product_cost ?? 0) : Number(costs.product_cost ?? saved?.costs?.product_cost ?? 0)
                   const serviceCost = Number((costs as any).service_delivery_cost ?? (saved?.costs?.service_delivery_cost ?? 0) ?? 0)
 
-                  const hasCalc = sameRange(saved, rng)
+                  const hasCalc = sameRange(saved, rng) && (!liveShopifyCosts || (canCalculateWithCost(pid || null) && saved?.product?.id === pid && Number(saved?.costs?.product_cost) === productCost && Number(saved?.costs?.service_delivery_cost ?? 0) === serviceCost))
                   const paidOrders = hasCalc ? Number(saved?.shopify?.paid_orders_total ?? 0) : 0
                   const ordersTotal = hasCalc ? Number(saved?.shopify?.orders_total ?? 0) : 0
                   const priceMad = hasCalc ? Number(saved?.product?.price_mad ?? 0) : 0
                   const inventory = hasCalc ? saved?.product?.inventory : undefined
-                  const profitPerOrder = hasCalc ? Number((saved as any)?.profit_per_paid_order_mad ?? (priceMad - productCost - serviceCost)) : 0
+                  const profitPerOrder = hasCalc ? priceMad - productCost - serviceCost : 0
                   const effectiveSpendMad = isMergedChild ? 0 : (isMergedPair ? mergedSpendMadLeader : (hasCalc ? Number(saved?.spend_mad || 0) : 0))
                   const net = hasCalc && !isMergedChild ? ((profitPerOrder * paidOrders) - effectiveSpendMad) : 0
                   const netClass = net >= 0 ? "bg-emerald-600 hover:bg-emerald-700" : "bg-rose-600 hover:bg-rose-700"
@@ -798,23 +953,28 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
                       <td className="px-3 py-2 text-right">
                         <input
                           type="number"
+                          min="0.01"
                           step="0.01"
-                          disabled={!pid}
+                          disabled={!pid || !!costSaving[pid]}
+                          aria-label={`Product cost ${pid || 'unmapped'}`}
                           value={pid ? String((costs as any).product_cost ?? "") : ""}
                           onChange={(e) => {
                             if (!pid) return
-                            const v = e.target.value === "" ? null : Number(e.target.value)
-                            setCostsByProduct((prev) => ({ ...prev, [pid]: { ...(prev[pid] || {}), product_cost: v } }))
+                            updateCost(pid,'product_cost',e.target.value)
                           }}
-                          onBlur={async () => {
+                          onFocus={() => { if(pid) costFocused.current[pid] = true }}
+                          onBlur={(event) => {
                             if (!pid) return
-                            const rec = costsByProduct[pid] || {}
-                            try {
-                              await profitCostsUpsert({ product_id: pid, product_cost: (rec as any).product_cost ?? null, store })
-                            } catch {}
+                            delete costFocused.current[pid]
+                            void saveProductCost(pid,event.currentTarget.value)
                           }}
                           className="w-28 rounded-md border px-2 py-1 text-sm bg-white disabled:bg-slate-50"
                         />
+                        {liveShopifyCosts && pid && <div className={`mt-1 text-[11px] ${liveCosts[pid]?.status === 'uniform' ? 'text-slate-500' : 'text-amber-700'}`} title={liveCosts[pid]?.error}>
+                          {!liveCosts[pid] || liveCosts[pid].status === 'loading' ? 'Loading Shopify cost…' : liveCosts[pid].status === 'uniform' ? 'Shopify cost' : liveCosts[pid].status === 'mixed' ? 'Shopify: variant costs differ' : liveCosts[pid].status === 'incomplete' ? 'Shopify: some costs missing' : liveCosts[pid].status === 'missing' ? 'Shopify: cost missing' : 'Shopify cost unavailable'}
+                        </div>}
+                        {pid && costSaving[pid] && <div className="mt-1 text-[11px] text-amber-700">Saving…</div>}
+                        {pid && costErrors[pid] && <div role="alert" className="mt-1 max-w-48 text-[11px] text-rose-700">{costErrors[pid]}</div>}
                         {hasCalc ? <div className="mt-1 text-[11px] text-slate-500">Total: {fmtMad((productCost || 0) * (paidOrders || 0))}</div> : null}
                       </td>
                       <td className="px-3 py-2 text-right">
@@ -825,15 +985,20 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
                           value={pid ? String((costs as any).service_delivery_cost ?? "") : ""}
                           onChange={(e) => {
                             if (!pid) return
-                            const v = e.target.value === "" ? null : Number(e.target.value)
-                            setCostsByProduct((prev) => ({ ...prev, [pid]: { ...(prev[pid] || {}), service_delivery_cost: v } }))
+                            updateCost(pid,'service_delivery_cost',e.target.value)
                           }}
+                          onFocus={() => { if(pid) costFocused.current[pid] = true }}
                           onBlur={async () => {
                             if (!pid) return
-                            const rec = costsByProduct[pid] || {}
+                            delete costFocused.current[pid]
+                            if(!serviceCostDirty.current[pid]) return
+                            const rec = costsRef.current[pid] || {}
+                            const version = costEdits.current[pid] || 0
                             try {
-                              await profitCostsUpsert({ product_id: pid, service_delivery_cost: (rec as any).service_delivery_cost ?? null, store })
-                            } catch {}
+                              const result = await profitCostsUpsert({ product_id: pid, service_delivery_cost: rec.service_delivery_cost ?? null, store })
+                              if(result.error) throw new Error(result.error)
+                              if(version === (costEdits.current[pid] || 0)) serviceCostDirty.current[pid] = false
+                            } catch(err) { setCostErrors(previous=>({...previous,[pid]:err instanceof Error ? err.message : 'Save failed'})) }
                           }}
                           className="w-36 rounded-md border px-2 py-1 text-sm bg-white disabled:bg-slate-50"
                         />
@@ -880,7 +1045,7 @@ function ProfitCalculator({ embedded }: { embedded: boolean }) {
                                 setError(String(e?.message || e))
                               }
                             }}
-                            disabled={busy}
+                            disabled={busy || !canCalculateWithCost(pid || null) || !!(partnerRow && !canCalculateWithCost(productIdForCampaign(partnerRow)))}
                             className="rounded-xl font-semibold inline-flex items-center gap-2 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs disabled:opacity-60"
                           >
                             <RefreshCw className={`w-4 h-4 ${busy ? "animate-spin" : ""}`} /> {hasCalc ? "Refresh calc" : "Calculate"}

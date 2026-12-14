@@ -4,12 +4,30 @@ import os
 import hashlib
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import requests
 
 from app.integrations.meta_client import _timed_meta_request
 from app.social_agent import repository as repo
 
 _permission_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+class PublicationUncertain(RuntimeError):
+    """Meta may have published the post without returning a usable receipt."""
+
+
+class InstagramHistoryUncertain(RuntimeError):
+    """Instagram history could not establish one receipt or a confirmed absence."""
+
+
+class _MetaAPIError(RuntimeError):
+    def __init__(self, code: Any, message: str):
+        super().__init__(f"Meta API error {code}: {message}")
+        self.code = str(code)
 
 
 def publishing_permissions(store: str | None) -> dict[str, Any]:
@@ -95,6 +113,9 @@ def _suffix(store: str | None) -> str:
 
 def _credentials(store: str | None) -> dict[str, str]:
     label = (store or "").strip().lower()
+    if label == "sendo":
+        from app.social_agent.sendo_connection import credentials
+        return credentials()
     if label == "nouralibas":
         label = "irrakids"
     suffix = _suffix(label)
@@ -122,11 +143,23 @@ def _credentials(store: str | None) -> dict[str, str]:
     }
 
 
-def _call(method: str, cfg: dict[str, str], path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _call(method: str, cfg: dict[str, str], path: str, payload: dict[str, Any] | None = None, *,
+          publishing: bool = False, timeout: float = 120) -> dict[str, Any]:
     data = dict(payload or {})
     data["access_token"] = cfg["token"]
     url = f"https://graph.facebook.com/{cfg['version']}/{path.lstrip('/')}"
-    response = _timed_meta_request(method.upper(), url, data=data if method.upper() == "POST" else None, params=data if method.upper() == "GET" else None, timeout=120)
+    try:
+        response = _timed_meta_request(method.upper(), url, data=data if method.upper() == "POST" else None,
+                                       params=data if method.upper() == "GET" else None, timeout=timeout)
+    except requests.ConnectTimeout:
+        raise RuntimeError("Connection to Meta timed out before the request could be sent") from None
+    except requests.RequestException as error:
+        # Request exception strings can contain GET query parameters including the token.
+        if publishing:
+            raise PublicationUncertain("Meta's publication response was lost. Check the destination for the post.") from None
+        raise RuntimeError(f"Meta request failed ({type(error).__name__})") from None
+    if publishing and response.status_code >= 500:
+        raise PublicationUncertain(f"Meta returned HTTP {response.status_code} during publication. Check the destination for the post.")
     try:
         body = response.json()
     except Exception:
@@ -135,7 +168,7 @@ def _call(method: str, cfg: dict[str, str], path: str, payload: dict[str, Any] |
         error = body.get("error") if isinstance(body, dict) else None
         message = error.get("message") if isinstance(error, dict) else str(body)
         code = error.get("code") if isinstance(error, dict) else response.status_code
-        raise RuntimeError(f"Meta API error {code}: {message}")
+        raise _MetaAPIError(code, message)
     return body if isinstance(body, dict) else {}
 
 
@@ -200,22 +233,163 @@ def publish_facebook_image(store: str | None, *, image_url: str, caption: str) -
     cfg = _page_credentials(store)
     facebook = _call("POST", cfg, f"{cfg['page_id']}/photos", {
         "url": image_url, "caption": caption, "published": "true",
-    })
-    return {"id": facebook.get("post_id") or facebook.get("id"), "photo_id": facebook.get("id")}
+    }, publishing=True)
+    receipt = facebook.get("post_id") or facebook.get("id")
+    if not receipt:
+        raise PublicationUncertain("Facebook did not return a publication ID. Check the Page for the photo.")
+    return {"id": receipt, "photo_id": facebook.get("id")}
 
 
-def publish_instagram_image(store: str | None, *, image_url: str, caption: str, alt_text: str) -> dict[str, Any]:
+def _instagram_image_url(url: str) -> str:
+    # Existing approved posters are PNG files on Shopify Files. Request a JPEG
+    # rendition of the same asset, including its original version and sizing.
+    parts = urlsplit(url)
+    if not (parts.hostname == "cdn.shopify.com" or parts.path.startswith("/cdn/shop/")):
+        return url
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "format"]
+    query.append(("format", "jpg"))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def create_instagram_container(store: str | None, image_url: str, caption: str, alt_text: str,
+                               video_url: str | None = None) -> str:
     cfg = _page_credentials(store)
-    ig_id = _instagram_id(cfg)
-    container = _call("POST", cfg, f"{ig_id}/media", {
-        "image_url": image_url, "caption": caption,
-        "accessibility_caption": alt_text[:1000],
-    })
+    payload: dict[str, Any] = {
+        "image_url": _instagram_image_url(image_url), "caption": caption, "alt_text": alt_text[:1000],
+    }
+    if video_url:
+        # Instagram feed posts accept JPEG only; an animated poster goes out as a Reel
+        # shared to the feed, with the approved still as its cover.
+        payload = {"media_type": "REELS", "video_url": video_url, "cover_url": _instagram_image_url(image_url),
+                   "caption": caption, "share_to_feed": "true"}
+    container = _call("POST", cfg, f"{_instagram_id(cfg)}/media", payload)
     creation_id = str(container.get("id") or "")
     if not creation_id:
         raise RuntimeError("Instagram did not create a media container")
-    instagram = _call("POST", cfg, f"{ig_id}/media_publish", {"creation_id": creation_id})
-    return {"id": instagram.get("id"), "container_id": creation_id}
+    return creation_id
+
+
+def get_instagram_container_status(store: str | None, container_id: str) -> str:
+    state = _call("GET", _page_credentials(store), container_id, {"fields": "status_code"})
+    status = str(state.get("status_code") or "").upper()
+    if status not in {"FINISHED", "IN_PROGRESS", "ERROR", "EXPIRED", "PUBLISHED"}:
+        raise RuntimeError("Instagram returned an unknown media container status")
+    return status
+
+
+def publish_ready_instagram_container(store: str | None, container_id: str) -> dict[str, Any]:
+    cfg = _page_credentials(store)
+    published = _call("POST", cfg, f"{_instagram_id(cfg)}/media_publish", {"creation_id": container_id}, publishing=True)
+    if not published.get("id"):
+        raise PublicationUncertain(f"Instagram did not return a publication ID for container {container_id}.")
+    return {"id": published["id"], "container_id": container_id}
+
+
+def publish_instagram_image(store: str | None, *, image_url: str, caption: str, alt_text: str,
+                            video_url: str | None = None) -> dict[str, Any]:
+    creation_id = create_instagram_container(store, image_url, caption, alt_text, video_url=video_url)
+    for attempt in range(3):
+        if attempt:
+            time.sleep(60)
+        status = get_instagram_container_status(store, creation_id)
+        if status == "FINISHED":
+            try:
+                return publish_ready_instagram_container(store, creation_id)
+            except _MetaAPIError as error:
+                # Meta can reject a container as not ready even after FINISHED.
+                # Only that explicit rejection is safe to submit again.
+                if error.code == "9007" and attempt < 2:
+                    continue
+                raise
+        if status == "PUBLISHED":
+            raise PublicationUncertain("Instagram reports that the image is already published. Check the account for its permalink.")
+        if status != "IN_PROGRESS":
+            raise RuntimeError(f"Instagram image processing failed: {status}")
+    raise RuntimeError("Instagram is still processing the image. Publication was not submitted.")
+
+
+def find_instagram_receipt(store: str | None, caption: str, since: datetime,
+                           media_types: tuple[str, ...] = ("IMAGE",)) -> dict[str, Any] | None:
+    """Find an exact image (or Reel) caption since the first attempt, or confirm its absence."""
+    if not caption:
+        raise InstagramHistoryUncertain("A saved caption is required to reconcile the post.")
+    # The database uses naive UTC and Graph reports whole-second timestamps.
+    start = (since if since.tzinfo else since.replace(tzinfo=timezone.utc)).replace(microsecond=0)
+    end = datetime.now(timezone.utc)
+    if start > end:
+        raise InstagramHistoryUncertain("The saved publication time is in the future.")
+    try:
+        cfg = _page_credentials(store)
+        path = f"{_instagram_id(cfg)}/media"
+    except RuntimeError as error:
+        raise InstagramHistoryUncertain(f"Cannot read this account's Instagram history: {error}") from error
+    params: dict[str, Any] = {"fields": "id,caption,timestamp,permalink,media_type", "limit": 100,
+                              "since": int(start.timestamp()) - 1, "until": int(end.timestamp()) + 1}
+    matches: dict[str, dict[str, Any]] = {}
+    deadline = time.monotonic() + 30
+    for _ in range(10):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise InstagramHistoryUncertain("The Instagram history lookup timed out before reaching the first attempt.")
+        try:
+            page = _call("GET", cfg, path, params, timeout=min(10, remaining))
+        except RuntimeError as error:
+            raise InstagramHistoryUncertain(f"Cannot read this account's Instagram history: {error}") from error
+        if not isinstance(page.get("data"), list):
+            raise InstagramHistoryUncertain("Instagram returned an incomplete media list.")
+        for item in page["data"]:
+            if not isinstance(item, dict):
+                raise InstagramHistoryUncertain("Instagram returned an invalid media record.")
+            if item.get("caption") != caption:
+                continue
+            if not item.get("media_type") or not item.get("id"):
+                raise InstagramHistoryUncertain("An Instagram caption matched a media record without a type or ID.")
+            if item["media_type"] not in media_types:
+                continue
+            try:
+                timestamp = datetime.fromisoformat(item["timestamp"])
+                if timestamp.tzinfo is None:
+                    raise ValueError("timezone missing")
+            except (KeyError, TypeError, ValueError):
+                raise InstagramHistoryUncertain("An Instagram caption matched a media record without a valid timestamp.") from None
+            if start <= timestamp <= end:
+                media_id = str(item["id"])
+                matches[media_id] = {"id": media_id, "permalink": item.get("permalink")}
+                if len(matches) > 1:
+                    raise InstagramHistoryUncertain("Multiple Instagram images match this caption and publication window.")
+        paging = page.get("paging", {})
+        if not isinstance(paging, dict):
+            raise InstagramHistoryUncertain("Instagram returned incomplete paging information.")
+        if not paging.get("next"):
+            return next(iter(matches.values()), None)
+        # Rebuild the continuation against the configured account's endpoint.
+        # Graph may return a cursor or a time-based paging token in its URL.
+        try:
+            continuation = dict(parse_qsl(urlsplit(paging["next"]).query))
+        except (TypeError, ValueError, AttributeError):
+            raise InstagramHistoryUncertain("Instagram returned an invalid history continuation URL.") from None
+        cursors = paging.get("cursors") or {}
+        if not isinstance(cursors, dict):
+            raise InstagramHistoryUncertain("Instagram returned invalid history cursors.")
+        after = cursors.get("after")
+        after = after or continuation.get("after")
+        if after and after != params.get("after"):
+            params["after"] = after
+            continue
+        until = continuation.get("until", "")
+        if not until.isdigit() or not params["since"] <= int(until) <= params["until"]:
+            raise InstagramHistoryUncertain("Instagram did not provide a usable history continuation.")
+        token = continuation.get("__paging_token", "")
+        if int(until) == params["until"] and token == params.get("__paging_token", ""):
+            raise InstagramHistoryUncertain("Instagram returned the same history continuation twice.")
+        params.pop("after", None)
+        params["until"] = int(until)
+        if token:
+            params["__paging_token"] = token
+        else:
+            params.pop("__paging_token", None)
+    # An incomplete scan cannot establish uniqueness.
+    raise InstagramHistoryUncertain("The Instagram history page limit was reached before covering the publication window.")
 
 
 def publish_image(store: str | None, *, image_url: str, caption: str, alt_text: str) -> dict[str, Any]:
@@ -261,9 +435,11 @@ def _summary_count(value: Any) -> int:
 
 
 def collect_post_metrics(store: str | None, platforms: dict[str, Any]) -> dict[str, Any]:
-    cfg = _page_credentials(store)
     result: dict[str, Any] = {"facebook": {}, "instagram": {}}
-    fb_id = str(((platforms.get("facebook") or {}).get("id")) or "")
+    graph_ids = {platform: receipt["id"] for platform, receipt in platforms.items()
+                 if platform in result and receipt and receipt.get("id") and receipt.get("source") != "manual"}
+    cfg = _page_credentials(store) if graph_ids else {}
+    fb_id = graph_ids.get("facebook")
     if fb_id:
         base = _call("GET", cfg, fb_id, {"fields": "created_time,permalink_url,shares,comments.limit(0).summary(true),likes.limit(0).summary(true),reactions.limit(0).summary(true)"})
         fb = {
@@ -282,7 +458,7 @@ def collect_post_metrics(store: str | None, platforms: dict[str, Any]) -> dict[s
         fb["reach"] = int(fb.get("post_impressions_unique") or 0)
         fb["interactions"] = fb["reactions"] + fb["comments"] + fb["shares"]
         result["facebook"] = fb
-    ig_id = str(((platforms.get("instagram") or {}).get("id")) or "")
+    ig_id = graph_ids.get("instagram")
     if ig_id:
         base = _call("GET", cfg, ig_id, {"fields": "timestamp,permalink,like_count,comments_count,media_type,media_product_type"})
         ig = {

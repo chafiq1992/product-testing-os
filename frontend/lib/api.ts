@@ -458,6 +458,11 @@ export async function campaignMappingUpsert(payload:{ campaign_key:string, kind:
   return data as { data?: { store?:string, campaign_key:string, kind:'product'|'collection', id:string }, error?: string }
 }
 
+export async function campaignMappingDelete(campaignKey: string, store: string){
+  const {data} = await axios.delete(`${base}/api/campaign_mappings`, { params: { campaign_key: campaignKey, store } })
+  return data as { data?: { deleted: boolean }, error?: string }
+}
+
 // Campaign meta (supplier fields + timeline)
 export type CampaignMetaRecord = {
   ads_analysis_signal?: Pick<CampaignAnalysisResult, 'product_signal' | 'confidence_level' | 'date_range' | 'analyzed_at'>,
@@ -642,6 +647,50 @@ export async function setGlobalPrompts(payload:{ angles_prompt?:string, title_de
   return data as { [key:string]: string }
 }
 
+export type ProductDeliveryIssue = {
+  order_id: string
+  order_name: string
+  variants: string[]
+  kind: 'product' | 'delivery' | 'queue' | 'unattributed' | 'unmatched'
+  status: string
+  reasons: string[]
+  notes: string[]
+  occurred_at: string | null
+}
+
+type ProductDeliveryScope = { store: string, product_id: string, start: string, end: string }
+
+export type ProductDeliveryReport = ProductDeliveryScope & {
+  shop_domain: string
+  as_of: string
+  delivery_available: boolean
+  warning: string | null
+  summary: {
+    received: number
+    fulfilled: number
+    cancelled: number
+    unfulfilled: number
+    partially_fulfilled: number
+    tracked: number | null
+    delivered: number | null
+    adverse: number | null
+    in_progress: number | null
+    queued: number | null
+    queue_errors: number | null
+    unmatched: number | null
+    product_complaints: number | null
+  }
+  issues: ProductDeliveryIssue[]
+}
+
+export async function fetchProductDeliveryIssues(scope: ProductDeliveryScope, signal: AbortSignal) {
+  const { data } = await axios.post<{ data?: ProductDeliveryReport, error?: string }>(
+    `${base}/api/ads-management/product-delivery-issues`, scope, { signal },
+  )
+  if (!data.data || data.error) throw new Error(data.error || 'The product delivery report was empty.')
+  return data.data
+}
+
 // Ads Management: aggregated bundle endpoint (single request for all data)
 export type AdsManagementBundle = {
   campaigns: MetaCampaignRow[],
@@ -758,14 +807,106 @@ export async function fetchCampaignAdsets(campaign_id: string, datePreset?: stri
   })
 }
 
+export type MetaAdCarouselItem = {
+  index: number,
+  media_type: 'image'|'video',
+  thumbnail_url?: string|null,
+  image_url?: string|null,
+  video_id?: string|null,
+  video_url?: string|null,
+  video_duration?: number|null,
+  embed_url?: string|null,
+  permalink_url?: string|null,
+  headline?: string,
+  description?: string,
+  link?: string,
+}
+
+export type MetaAdMediaItem = {
+  ad_id: string,
+  adset_id: string,
+  account_id?: string|null,
+  name: string,
+  status?: string|null,
+  creative_id?: string|null,
+  media_type: 'video'|'image'|'carousel'|'unknown',
+  thumbnail_url?: string|null,
+  image_url?: string|null,
+  video_id?: string|null,
+  video_url?: string|null,
+  video_duration?: number|null,
+  embed_url?: string|null,
+  permalink_url?: string|null,
+  preview_shareable_link?: string|null,
+  headline?: string,
+  primary_text?: string,
+  description?: string,
+  cta_type?: string,
+  landing_url?: string,
+  page_id?: string|null,
+  carousel_items?: MetaAdCarouselItem[],
+}
+
+export type MetaAdPlaybackInfo = {
+  ad_id: string,
+  video_id?: string|null,
+  video_url?: string|null,
+  poster_url?: string|null,
+  duration?: number|null,
+  preview_iframe_url?: string|null,
+  embed_url?: string|null,
+  permalink_url?: string|null,
+  preview_shareable_link?: string|null,
+  ad_format?: string|null,
+}
+
+export async function fetchCampaignAdsetAds(
+  campaign_id: string,
+  opts?: { store?: string, adAccount?: string, refresh?: boolean },
+){
+  const parts: string[] = []
+  const st = opts?.store ?? selectedStore()
+  if(st) parts.push(`store=${encodeURIComponent(st)}`)
+  if(opts?.adAccount) parts.push(`ad_account=${encodeURIComponent(opts.adAccount)}`)
+  if(opts?.refresh) parts.push('refresh=true')
+  const qp = parts.length ? `?${parts.join('&')}` : ''
+  const url = `${base}/api/meta/campaigns/${encodeURIComponent(campaign_id)}/adsets/ads${qp}`
+  if(opts?.refresh){
+    const { data } = await axios.get(url)
+    return data as { data: Record<string, MetaAdMediaItem[]> } & MetaDetailFailure
+  }
+  return __dedupe(`GET ${url}`, async ()=>{
+    const { data } = await axios.get(url)
+    return data as { data: Record<string, MetaAdMediaItem[]> } & MetaDetailFailure
+  })
+}
+
+export async function fetchAdMediaPlayback(
+  ad_id: string,
+  opts?: { videoId?: string|null, pageId?: string|null, adFormat?: string, store?: string, adAccount?: string, refresh?: boolean },
+){
+  const parts: string[] = []
+  const st = opts?.store ?? selectedStore()
+  if(st) parts.push(`store=${encodeURIComponent(st)}`)
+  if(opts?.adAccount) parts.push(`ad_account=${encodeURIComponent(opts.adAccount)}`)
+  if(opts?.videoId) parts.push(`video_id=${encodeURIComponent(opts.videoId)}`)
+  if(opts?.pageId) parts.push(`page_id=${encodeURIComponent(opts.pageId)}`)
+  if(opts?.adFormat) parts.push(`ad_format=${encodeURIComponent(opts.adFormat)}`)
+  if(opts?.refresh) parts.push('refresh=true')
+  const qp = parts.length ? `?${parts.join('&')}` : ''
+  const url = `${base}/api/meta/ads/${encodeURIComponent(ad_id)}/playback${qp}`
+  const { data } = await axios.get(url)
+  return data as { data: MetaAdPlaybackInfo | null } & MetaDetailFailure
+}
+
 export async function metaSetAdsetStatus(adset_id: string, status: 'ACTIVE'|'PAUSED', context?: { store?: string, ad_account?: string }){
   const {data} = await axios.post(`${base}/api/meta/adsets/${encodeURIComponent(adset_id)}/status`, { status, store: context?.store ?? selectedStore(), ad_account: context?.ad_account })
   return data as { data?: any, error?: string }
 }
 
-export async function fetchCampaignPerformance(campaign_id: string, days?: number, tz?: string){
+export async function fetchCampaignPerformance(campaign_id: string, days?: number, tz?: string, store?: string){
   const parts: string[] = []
-  parts.push(`store=${encodeURIComponent(selectedStore() || '')}`)
+  parts.push(`store=${encodeURIComponent(store ?? selectedStore() ?? '')}`)
   if(typeof days==='number') parts.push(`days=${days}`)
   if(tz) parts.push(`tz=${encodeURIComponent(tz)}`)
   const qp = parts.length? `?${parts.join('&')}` : ''
@@ -782,6 +923,7 @@ export type AttributedOrder = {
   landing_site?: string|null,
   utm?: Record<string,string>,
   ad_id?: string,
+  adset_id?: string,
   campaign_id?: string,
   store?: string,
 }
@@ -808,21 +950,54 @@ export async function fetchCampaignAdsetOrders(campaign_id: string, range: { sta
   })
 }
 
-export type CollectionCampaignOrders = {
+export type CollectionOrderChannel = 'storefront'|'whatsapp'|'unknown'
+export type CollectionAttributedOrder = AttributedOrder & {
+  order_channel: CollectionOrderChannel,
+  attribution_basis: 'collection_tag'|'campaign_mapping',
+}
+export type CollectionOrderSummary = {
+  timezone?: string,
+  source_count: number,
+  channel_counts: Record<CollectionOrderChannel, number>,
+  daily_counts: Record<string, number>,
+  collection_only_count: number,
+  collection_only_channels: Record<CollectionOrderChannel, number>,
+  tagged_collection_count: number,
+  tagged_collection_channels: Record<CollectionOrderChannel, number>,
+  unattributed_whatsapp_count: number,
+}
+export type CollectionCampaignOrders = CollectionOrderSummary & {
+  orders: CollectionAttributedOrder[],
   product_ids: string[],
-  products: Record<string, { count: number, orders: AttributedOrder[] }>,
+  products: Record<string, { count: number, orders: CollectionAttributedOrder[] }>,
   campaign_count: number,
   collection_count: number,
 }
 
-export async function fetchCampaignCollectionOrders(campaignId: string, collectionId: string, range: { start: string, end: string }, store?: string){
+type CollectionMetaScope = { metaStore?: string, adAccount?: string, reportingTimeZone?: string }
+type CollectionOrderRange = { start: string, end: string }
+export function fetchCampaignCollectionOrders(campaignId: string, collectionId: string, range: CollectionOrderRange, store: string, summaryOnly: true, meta?: CollectionMetaScope): Promise<CollectionOrderSummary>
+export function fetchCampaignCollectionOrders(campaignId: string, collectionId: string, range: CollectionOrderRange, store: string, summaryOnly?: false, meta?: CollectionMetaScope): Promise<CollectionCampaignOrders>
+export async function fetchCampaignCollectionOrders(campaignId: string, collectionId: string, range: CollectionOrderRange, store: string, summaryOnly = false, meta?: CollectionMetaScope){
   const params = new URLSearchParams({ collection_id: collectionId, start: range.start, end: range.end })
-  const selected = store ?? selectedStore()
-  if(selected) params.set('store', selected)
+  params.set('store', store)
+  if(summaryOnly) params.set('summary_only', 'true')
+  if(meta?.metaStore) params.set('meta_store', meta.metaStore)
+  if(meta?.adAccount) params.set('ad_account', meta.adAccount)
   const url = `${base}/api/meta/campaigns/${encodeURIComponent(campaignId)}/collection/orders?${params}`
-  return __dedupe(`GET ${url}`, async ()=>{
-    const {data} = await axios.get(url)
-    return data as { data: CollectionCampaignOrders, error?: string }
+  const timeZone = meta?.reportingTimeZone
+  return __dedupe(`GET ${url} ${timeZone || ''}`, async ()=>{
+    const {data: response} = await axios.get(url, timeZone ? { headers: { 'X-Reporting-Timezone': timeZone } } : undefined)
+    if(response?.error) throw new Error(response.error)
+    const data = response?.data
+    if(!Number.isInteger(data?.source_count) || !data.channel_counts || !data.daily_counts ||
+       !Number.isInteger(data.collection_only_count) || !Number.isInteger(data.tagged_collection_count)){
+      throw new Error('Collection attribution is unavailable')
+    }
+    if(!summaryOnly && (!Array.isArray(data.orders) || !Array.isArray(data.product_ids) || !data.products)){
+      throw new Error('Collection order details are unavailable')
+    }
+    return data as CollectionCampaignOrders
   })
 }
 
@@ -866,11 +1041,13 @@ export async function shopifyProductsBrief(payload:{ ids: string[], store?: stri
   const url = `${base}/api/shopify/products_brief`
   return __dedupe(`POST ${url} ${__stableStringify(body)}`, async ()=>{
     const {data} = await axios.post(url, body)
-    return data as { data: { [id:string]: { image?: string|null, total_available: number, zero_variants: number, zero_sizes?: number, price?: number|null } }, error?: string }
+    return data as { data: { [id:string]: { image?: string|null, total_available: number, zero_variants: number, zero_sizes?: number, price?: number|null, tags?: string[], store?: string } }, error?: string }
   })
 }
 
 export type AdsShopifyHydrateProduct = {
+  tags?: string[],
+  store?: string,
   image?: string|null,
   total_available?: number,
   zero_variants?: number,
@@ -942,6 +1119,30 @@ export async function shopifyOrdersCountTotal(payload:{ start: string, end: stri
 }
 
 // Profit Calculator costs (per product)
+export type ShopifyProductUnitCost = {
+  product_id: string
+  store: string
+  product_cost: number | null
+  status: 'uniform' | 'missing' | 'mixed' | 'incomplete'
+  variant_count: number
+  missing_variants: number
+  unit_costs: number[]
+  source: 'shopify'
+}
+
+export async function shopifyProductCostsRead(payload: { store: string, product_ids: string[] }) {
+  const ids = [...new Set(payload.product_ids.map(String).filter(id => /^\d+$/.test(id)))]
+  const data: Record<string, ShopifyProductUnitCost> = {}
+  const errors: Array<{ product_id: string, error: string }> = []
+  for(let offset = 0; offset < ids.length; offset += 100) {
+    const response = await axios.post(`${base}/api/product-costs/read`, { store: payload.store, product_ids: ids.slice(offset, offset + 100) })
+    if(response.data?.error) throw new Error(String(response.data.error))
+    Object.assign(data, response.data?.data || {})
+    errors.push(...(response.data?.errors || []))
+  }
+  return { data, errors }
+}
+
 export async function profitCostsList(store?: string){
   const params: string[] = []
   const s = store ?? selectedStore()
@@ -1613,6 +1814,92 @@ export async function systemHealthMe(){
   return data as { data?: { admin: { email: string, name?: string|null } }, error?: string }
 }
 
+export const SENDO_INSTAGRAM_USERNAME = 'sendolivraison'
+
+export type SendoDraft = {
+  id:string, topic_key:string, topic_title:string, status:string, caption:string, alt_text:string,
+  image_prompt?:string, headline:string, has_image:boolean, updated_at:string, created_at:string,
+  error?:string|null, permalink?:string|null, media_id?:string|null,
+  approved_by?:string|null, approved_at?:string|null, auto_released?:boolean, username?:string|null, editorial_angle?:string|null,
+  scheduled_for?:string|null, metrics?:{reach:number|null, interactions:number|null, engagement_rate:number|null}|null,
+}
+export type SendoStage = 'analyzer'|'copy'|'image_prompt'
+export type SendoConfig = Pick<SocialAgentConfig,
+  | `${SendoStage}_${'model'|'reasoning'|'max_output_tokens'|'instructions'}`
+  | 'enabled'|'timezone'|'posting_window_start'|'posting_window_end'|'post_interval_minutes'|'batch_size'|'prepare_minutes_before'
+  | 'image_provider'|'openai_image_model'|'gemini_image_model'|'image_quality'|'image_size'|'image_text_mode'|'image_cta_ar'
+  | 'image_instructions'|'caption_max_chars'|'hashtags'|'cost_instructions'|'brand_notes'
+> & {schedule_mode:'rolling',live_publish:false,ai_review_enabled:false,auto_publish_after_24h:boolean}
+export type SendoRun = {
+  id:string,slot:'rolling',status:string,target_count:number,completed_count:number,
+  context:{local_date:string,scheduled_for:string[],batch_index:number},
+  slots:{scheduled_for:string,position:number,status:string,draft_id?:string|null,topic_title?:string|null}[],
+}
+export type SendoDashboard = {
+  account:{ready:boolean, username:string|null, reason?:string},
+  model:string, reasoning:string, cadence:string,
+  automation:{enabled:boolean, last_check_at?:string}, topics:{key:string, title:string}[], drafts:SendoDraft[],
+  config:SendoConfig, runs:SendoRun[],
+  stats:{generated:number,review_approved:number,published:number,rejected:number,awaiting_approval:number,measured_posts:number,
+    total_reach:number|null,total_interactions:number|null,engagement_rate:number|null},
+  scheduler:{mode:'rolling',last_tick_at:string|null,daily_post_count:number,daily_batch_count:number,last_analytics?:string|null},
+  best_posts:SendoDraft[],learning:{summary:string,winning_patterns:string[],next_rules:string[],sample_size:number},
+}
+const sendoAgentBase = `${base}/api/social-agent/sendo`
+
+export async function getSendoDashboard(){
+  const response=await axios.get<{data:SendoDashboard}>(`${sendoAgentBase}/dashboard`, {headers:systemAdminHeaders(), timeout:30000})
+  return response.data.data
+}
+export async function getSendoDraftImage(id:string, signal:AbortSignal){
+  const response=await axios.get<Blob>(`${sendoAgentBase}/drafts/${encodeURIComponent(id)}/image`, {
+    headers:systemAdminHeaders(), responseType:'blob', signal, timeout:45000,
+  })
+  if(!response.data.type.startsWith('image/')) throw new Error('Draft image unavailable.')
+  return response.data
+}
+export async function generateSendoDraft(){
+  const response=await axios.post<{data:SendoDraft}>(`${sendoAgentBase}/generate`, {}, {headers:systemAdminHeaders(), timeout:600000})
+  return response.data.data
+}
+export async function setSendoDraftAutomation(enabled:boolean){
+  await axios.put(`${sendoAgentBase}/automation`, {enabled}, {headers:systemAdminHeaders(),timeout:30000})
+}
+export async function saveSendoConfig(patch:Partial<SendoConfig>){
+  const result=await axios.put<{data:SendoConfig}>(`${sendoAgentBase}/config`, {patch}, {headers:systemAdminHeaders(),timeout:30000})
+  return result.data.data
+}
+export async function runSendoBatch(action:'start-now'|'batches'|'prepare-next'){
+  const result=await axios.post<{data:{run:SendoRun|null,post:SendoDraft|null,already_started?:boolean}}>(
+    `${sendoAgentBase}/${action}`, {}, {headers:systemAdminHeaders(),timeout:600000},
+  )
+  return result.data.data
+}
+export async function refreshSendoAnalytics(){
+  await axios.post(`${sendoAgentBase}/analytics`, {}, {headers:systemAdminHeaders(),timeout:120000})
+}
+export async function connectSendoInstagram(username:string){
+  const response=await axios.post<{data:{url:string}}>(`${sendoAgentBase}/connect`, {username}, {headers:systemAdminHeaders(),timeout:30000})
+  const url=new URL(response.data.data.url)
+  if(url.protocol!=='https:' || !['facebook.com','www.facebook.com'].includes(url.hostname) || url.username || url.password || url.port){
+    throw new Error('Meta returned an unexpected connection address.')
+  }
+  return url.href
+}
+export async function saveSendoCaption(draft:SendoDraft, caption:string){
+  const response=await axios.put<{data:SendoDraft}>(`${sendoAgentBase}/drafts/${encodeURIComponent(draft.id)}/caption`, {
+    caption,expected_updated_at:draft.updated_at,
+  }, {headers:systemAdminHeaders(),timeout:30000})
+  return response.data.data
+}
+export async function reviewSendoDraft(draft:SendoDraft, action:{kind:'reject'}|{kind:'approve-publish',username:string}){
+  const payload=action.kind==='reject' ? {} : {expected_username:action.username}
+  const response=await axios.post<{data:SendoDraft}>(`${sendoAgentBase}/drafts/${encodeURIComponent(draft.id)}/${action.kind}`, {
+    ...payload,expected_updated_at:draft.updated_at,confirm:true,
+  }, {headers:systemAdminHeaders(),timeout:180000})
+  return response.data.data
+}
+
 export async function systemHealthSnapshot(){
   const { data } = await axios.get(`${base}/api/system-health/snapshot`, { headers: { ...systemAdminHeaders() } })
   return data as { data?: any, error?: string }
@@ -1649,9 +1936,16 @@ export type SocialAgentConfig = SocialAgentPipelineConfig & {
   image_instructions: string
   image_text_mode: 'headline_benefit'|'headline'|'none'
   image_badge_mode: 'price'|'discount'|'none'
+  copy_language?: 'darija'|'fusha'
   image_cta_ar: string
+  image_follow_cta?: string
   source_image_limit: number
   caption_max_chars: number
+  animated_every?: number
+  animated_image_model?: 'gpt-image-2.6-flare'|'gpt-image-2.6-sunburst'
+  animated_frame_count?: number
+  animated_frame_ms?: number
+  animated_video_seconds?: number
   cost_instructions: string
   enabled: boolean
   live_publish: boolean
@@ -1677,6 +1971,14 @@ export type SocialAgentConfig = SocialAgentPipelineConfig & {
   brand_notes: string
   hashtags: string[]
   analytics_lookback_days: number
+  content_themes_enabled?: boolean
+  brand_promises?: Record<string, string>
+  dm_offer_enabled?: boolean
+  dm_offer_extra_percent?: number
+  dm_offer_max_total_percent?: number
+  dm_offer_min_extra_percent?: number
+  dm_offer_every?: number
+  dm_offer_valid_days?: number
 }
 
 export type SocialAgentPost = {
@@ -1699,8 +2001,17 @@ export type SocialAgentPost = {
   publish_caption?: string
 }
 
+export type InstagramRecovery = {
+  last_tick_at?: string | null
+  phase?: string | null
+  last_post_id?: string | null
+  next_publish_at?: string | null
+  last_outcome?: string | null
+}
+
 export type SocialAgentDashboard = {
   config: SocialAgentConfig
+  text_generator?: { configured: boolean, dedicated: boolean, credential_label: string }
   image_generator: { provider: 'openai'|'gemini', model: string, label: string, configured: boolean, ready: boolean }
   learning: any
   runs: any[]
@@ -1715,13 +2026,20 @@ export type SocialAgentDashboard = {
     total_interactions: number
     engagement_rate: number
   }
-  scheduler: { endpoint: string, secret_configured: boolean, last_analytics: any, mode?: string, daily_post_count?: number, daily_batch_count?: number, catalog_refresh?: string }
+  scheduler: { endpoint: string, secret_configured: boolean, last_tick_at?: string|null, instagram_recovery?: InstagramRecovery|null, last_analytics: any, mode?: string, daily_post_count?: number, daily_batch_count?: number, catalog_refresh?: string }
 }
 
 export async function socialAgentDashboard(store?: string){
   const s = store ?? selectedStore() ?? 'irrakids'
   const { data } = await axios.get(`${base}/api/social-agent/dashboard?store=${encodeURIComponent(s)}`, { headers: { ...systemAdminHeaders() } })
   return data as { data?: SocialAgentDashboard, error?: string }
+}
+
+export async function instagramRecoveryStatus(store: string, signal: AbortSignal) {
+  const {data} = await axios.get(`${base}/api/social-agent/instagram-recovery`, {
+    params: {store}, headers: systemAdminHeaders(), signal, timeout: 15000,
+  })
+  return data as {data: InstagramRecovery | null}
 }
 
 export async function socialAgentCatalog(store?: string, limit=20){
@@ -1764,6 +2082,26 @@ export async function publishSocialPost(store: string, postId: string, force=fal
 export async function getSocialPostReview(store:string, postId:string){
   const {data}=await axios.get(`${base}/api/social-agent/posts/${encodeURIComponent(postId)}/review`, {params:{store},headers:systemAdminHeaders()})
   return data as {data?:SocialAgentPost,error?:string}
+}
+
+export type SocialPlatform = 'facebook' | 'instagram'
+
+export async function socialRecoveryPosts(store: string, offset: number, limit: number, group?: 'delivery' | 'review') {
+  const {data} = await axios.get(`${base}/api/social-agent/recovery`, {
+    params: {store, offset, limit, group}, headers: systemAdminHeaders(),
+  })
+  return data as {data?: {posts: SocialAgentPost[], total: number}, error?: string}
+}
+
+export async function updateSocialHandoff(store: string, post: SocialAgentPost, action:
+  | {kind: 'handoff' | 'handoff-release'}
+  | {kind: 'handoff-receipt', platform: SocialPlatform, permalink: string}
+) {
+  const {kind, ...receipt} = action
+  const {data} = await axios.post(`${base}/api/social-agent/posts/${encodeURIComponent(post.id)}/${kind}`, {
+    store, expected_updated_at: post.updated_at, confirm: true, ...receipt,
+  }, {headers: systemAdminHeaders()})
+  return data as {data?: SocialAgentPost, error?: string}
 }
 
 export async function generateSocialReviewDraft(store:string, postId:string){
@@ -1916,3 +2254,154 @@ export async function startSocialAgentNow(store: string){
   const { data } = await axios.post(`${base}/api/social-agent/start-now`, { store }, { headers: { ...systemAdminHeaders() }, timeout: 600000 })
   return data
 }
+
+// -------- Marketplace Agent (Shopify -> Chattbase -> Facebook Marketplace) --------
+export type MarketplaceAgentConfig = {
+  enabled: boolean
+  publish_mode: 'assisted' | 'auto'
+  copy_language: 'darija' | 'fusha' | 'french'
+  default_city: string
+  default_category: string
+  default_condition: string
+  minimum_inventory: number
+  daily_listing_cap: number
+  rotation_days: number
+  brand_promises: string
+  brand_notes: string
+  model: string
+  chattbase_base_url: string
+  chattbase_workspace: string
+  default_profile_id: string
+  has_chattbase_agent_key?: boolean
+  has_chattbase_webhook_secret?: boolean
+}
+
+export type MarketplaceAgentListing = {
+  id: string
+  store: string
+  status: string
+  shopify_product_id: string
+  shopify_handle: string
+  product?: any
+  title: string
+  price_mad: number
+  category: string
+  condition: string
+  location: string
+  description: string
+  images: string[]
+  tags: string[]
+  strategy?: any
+  target_profile_id: string
+  publish_mode: 'assisted' | 'auto'
+  chattbase_listing_id: string
+  fb_listing_id: string
+  fb_listing_url: string
+  error?: { message?: string } | null
+  published_at?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export type MarketplaceAgentDashboard = {
+  store: string
+  config: MarketplaceAgentConfig
+  bridge: {
+    connected: boolean
+    workspace?: string
+    profiles: Array<{ asset_id: string; name: string; city: string; status: string; active: boolean; safety_mode: string }>
+    counts?: Record<string, number>
+    ai_mode?: string
+    error?: string
+  }
+  summary: {
+    drafts: number
+    queued: number
+    published: number
+    failed: number
+    active_profiles: number
+    open_chats: number
+  }
+  listings: MarketplaceAgentListing[]
+  events: Array<{ id: string; event_type: string; payload: any; created_at: string }>
+}
+
+export async function marketplaceAgentDashboard(store: string){
+  const { data } = await axios.get(`${base}/api/marketplace-agent/dashboard?store=${encodeURIComponent(store)}`, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: MarketplaceAgentDashboard; error?: string }
+}
+
+export async function saveMarketplaceAgentConfig(store: string, patch: Record<string, any>){
+  const { data } = await axios.put(`${base}/api/marketplace-agent/config`, { store, patch }, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: MarketplaceAgentConfig; error?: string }
+}
+
+export async function marketplaceAgentCatalog(store: string, limit = 30){
+  const { data } = await axios.get(`${base}/api/marketplace-agent/catalog?store=${encodeURIComponent(store)}&limit=${limit}`, {
+    headers: { ...systemAdminHeaders() }, timeout: 120000,
+  })
+  return data as { data?: { items: any[]; total: number }; error?: string }
+}
+
+export async function generateMarketplaceListing(payload: {
+  store: string; product_id?: string; target_profile_id?: string; city?: string; publish_mode?: string
+}){
+  const { data } = await axios.post(`${base}/api/marketplace-agent/listings/generate`, payload, {
+    headers: { ...systemAdminHeaders() }, timeout: 120000,
+  })
+  return data as { data?: MarketplaceAgentListing; error?: string }
+}
+
+export async function generateMarketplaceBatch(store: string, count = 3, target_profile_id = ''){
+  const { data } = await axios.post(`${base}/api/marketplace-agent/listings/batch`, { store, count, target_profile_id }, {
+    headers: { ...systemAdminHeaders() }, timeout: 240000,
+  })
+  return data as { data?: { items: MarketplaceAgentListing[] }; error?: string }
+}
+
+export async function updateMarketplaceListing(listingId: string, payload: Record<string, any>){
+  const { data } = await axios.patch(`${base}/api/marketplace-agent/listings/${encodeURIComponent(listingId)}`, payload, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: MarketplaceAgentListing; error?: string }
+}
+
+export async function queueMarketplaceListing(listingId: string, payload: { store: string; target_profile_id?: string; publish_mode?: string }){
+  const { data } = await axios.post(`${base}/api/marketplace-agent/listings/${encodeURIComponent(listingId)}/queue`, payload, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: MarketplaceAgentListing; error?: string }
+}
+
+export async function rejectMarketplaceListing(listingId: string, store: string){
+  const { data } = await axios.post(`${base}/api/marketplace-agent/listings/${encodeURIComponent(listingId)}/reject`, { store }, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: MarketplaceAgentListing; error?: string }
+}
+
+export async function syncMarketplaceChattbase(store: string){
+  const { data } = await axios.post(`${base}/api/marketplace-agent/sync`, { store }, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: any; error?: string }
+}
+
+export async function marketplaceAgentConversations(store: string){
+  const { data } = await axios.get(`${base}/api/marketplace-agent/conversations?store=${encodeURIComponent(store)}`, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: { items: any[]; connected: boolean }; error?: string }
+}
+
+export async function replyMarketplaceConversation(store: string, threadId: string, text: string){
+  const { data } = await axios.post(`${base}/api/marketplace-agent/conversations/${encodeURIComponent(threadId)}/reply`, { store, text }, {
+    headers: { ...systemAdminHeaders() }, timeout: 60000,
+  })
+  return data as { data?: any; error?: string }
+}
+

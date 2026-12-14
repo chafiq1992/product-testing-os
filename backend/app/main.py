@@ -41,7 +41,9 @@ from app.integrations.shopify_client import _build_page_body_html
 from app.integrations.shopify_client import count_orders_total_processed, count_orders_total_created
 from app.integrations.shopify_client import list_orders_with_utms_processed, list_orders_with_utms_processed_multi
 from app.integrations.shopify_client import get_order_product_ids
-from app.ads_attribution import collection_order_breakdown
+from app.ads_attribution import collection_report_bounds, collection_source_report, collection_product_breakdown
+from app.integrations.collection_orders import collection_report_zone, list_collection_source_orders
+from app.integrations.meta_client import campaign_source_ids
 from app.integrations.shopify_client import list_orders_open_unfulfilled, cycle_tag, set_cod_tag, has_cod_tag
 from app.integrations.meta_client import create_campaign_with_ads
 from app.integrations.meta_client import list_saved_audiences
@@ -52,7 +54,7 @@ from app.meta_connection import router as _meta_connection_router, reporting_tok
 from app.tenant_context import current_workspace
 from app.integrations.meta_client import list_ads_for_adsets, list_ads_with_tracking_for_adsets, meta_tracking_signature_matches
 from app.integrations.meta_client import list_campaign_adsets
-from app.integrations.meta_client import list_campaign_ads_by_adset, meta_cache_identity, MetaRateLimitError
+from app.integrations.meta_client import list_campaign_ads_by_adset, list_campaign_ads_media, get_ad_media_playback, meta_cache_identity, MetaRateLimitError
 from app.integrations.meta_client import create_draft_image_campaign
 from app.integrations.meta_client import create_draft_carousel_campaign
 from app.integrations.meta_client import get_campaign_ad_creatives
@@ -123,6 +125,14 @@ app = FastAPI(
     redoc_url="/redoc" if _DOCS else None,
     openapi_url="/openapi.json" if _DOCS else None,
 )
+
+# Private ChatGPT Ads Manager connector (explicit opt-in configuration).
+from app.ads_connector.auth import router as _ads_connector_auth_router
+from app.ads_connector.routes import router as _ads_connector_router
+app.include_router(_ads_connector_auth_router)
+app.include_router(_ads_connector_router)
+from app.ads_connector.integration import register_self_verified_paths as _register_ads_connector_paths
+_register_ads_connector_paths()
 app.add_middleware(_auth_gate.AuthGateMiddleware)
 app.include_router(_auth_gate.router)
 from app.operator_users import router as _operator_users_router  # noqa: E402
@@ -181,6 +191,10 @@ app.include_router(_chat.router)
 from app.social_agent.routes import router as _social_agent_router  # noqa: E402
 app.include_router(_social_agent_router)
 
+# Autonomous Shopify -> Facebook Marketplace Agent bridged through Chattbase.
+from app.marketplace_agent.routes import router as _marketplace_agent_router  # noqa: E402
+app.include_router(_marketplace_agent_router)
+
 # Governed paid-ad launcher: Shopify + OpenAI Agents SDK + Meta Marketing API.
 from app.ad_launcher.routes import router as _ad_launcher_router  # noqa: E402
 app.include_router(_ad_launcher_router)
@@ -191,8 +205,17 @@ from app.purchase_orders import router as _purchase_orders_router  # noqa: E402
 from app.owner_analyzer import router as _owner_analyzer_router  # noqa: E402
 app.include_router(_purchase_orders_router)
 app.include_router(_owner_analyzer_router)
+from app.product_controls import router as _product_controls_router  # noqa: E402
+app.include_router(_product_controls_router)
+from app.confirmation_tools import router as _confirmation_tools_router  # noqa: E402
+app.include_router(_confirmation_tools_router)
 from app.product_owners import router as _product_owners_router  # noqa: E402
 app.include_router(_product_owners_router)
+from app.product_costs import router as _product_costs_router  # noqa: E402
+app.include_router(_product_costs_router)
+from app import product_costs as _product_costs  # noqa: E402
+from app.product_delivery_issues import router as _product_delivery_issues_router  # noqa: E402
+app.include_router(_product_delivery_issues_router)
 # Background poller keeps the incident log up to date even when nobody is
 # watching the dashboard, so issues that occurred while the admin was away
 # are still visible (with first/last-seen timestamps) when they return.
@@ -357,6 +380,7 @@ def _invalidate_caches_for_status_change():
                 if any(prefix in k for prefix in (
                     "meta_campaigns",
                     "meta_campaign_adsets",
+                    "meta_campaign_adset_ads",
                     "ads_mgmt_bundle",
                     "meta_campaign_adset_orders",
                 ))
@@ -1935,6 +1959,8 @@ def _ads_refresh_hydrate_sync(store_list: list[str | None], product_ids: list[st
                         "zero_variants": data.get("zero_variants"),
                         "zero_sizes": data.get("zero_sizes"),
                         "price": data.get("price"),
+                        "tags": data.get("tags") or [],
+                        "store": data.get("store") or st,
                     })
 
     if "orders" in include:
@@ -2282,7 +2308,7 @@ async def api_upsert_campaign_mapping(req: CampaignMappingUpsertRequest):
             return {"error": "missing_fields"}
         if kind not in ("product", "collection"):
             return {"error": "invalid_kind"}
-        out = db.upsert_campaign_mapping(req.store, key, kind, target_id)
+        out = db.upsert_campaign_mapping(_canonical_store_label(req.store), key, kind, target_id)
         return {"data": out}
     except Exception as e:
         return {"error": str(e)}
@@ -2291,10 +2317,19 @@ async def api_upsert_campaign_mapping(req: CampaignMappingUpsertRequest):
 @app.get("/api/campaign_mappings")
 async def api_list_campaign_mappings(store: str | None = None):
     try:
-        items = db.list_campaign_mappings(store)
+        items = db.list_campaign_mappings(_canonical_store_label(store))
         return {"data": items}
     except Exception as e:
         return {"error": str(e), "data": {}}
+
+
+@app.delete("/api/campaign_mappings")
+async def api_clear_campaign_mapping(campaign_key: str, store: str | None = None):
+    key = campaign_key.strip()
+    if not key:
+        return {"error": "missing_campaign_key"}
+    deleted = await run_in_threadpool(db.delete_campaign_mapping, _canonical_store_label(store), key)
+    return {"data": {"deleted": deleted}}
 
 
 # -------- Campaign Meta (supplier fields + timeline, stored in AppSetting) --------
@@ -2518,9 +2553,11 @@ async def _ads_management_bundle_impl(
             return await _ads_management_bundle_compute(acct, date_preset, start, end, store, profit_only=bool(profit_only))
 
         with meta_access_token_scope(reporting_token(store, acct)):
-            result = await _cached(bundle_key, 25, _compute_bundle)
-        result["ad_account"] = ad_account_info
-        return {"data": result}
+            result, mappings = await asyncio.gather(
+                _cached(bundle_key, 25, _compute_bundle),
+                run_in_threadpool(db.list_campaign_mappings, _canonical_store_label(store)),
+            )
+        return {"data": {**result, "mappings": mappings, "ad_account": ad_account_info}}
     except Exception as e:
         return {"error": str(e), "data": {}}
 
@@ -2549,12 +2586,6 @@ async def _ads_management_bundle_compute(acct, date_preset, start, end, store, p
         except asyncio.TimeoutError as exc:
             raise RuntimeError("Meta campaign request timed out") from exc
 
-    async def _fetch_mappings():
-        try:
-            return db.list_campaign_mappings(store)
-        except Exception:
-            return {}
-
     async def _fetch_meta():
         try:
             # The table only needs list-view fields and task badge counts. Large
@@ -2572,16 +2603,14 @@ async def _ads_management_bundle_compute(acct, date_preset, start, end, store, p
         except Exception:
             return {"phases": {"testing": [], "action1": [], "micro_scaling": [], "macro_scaling": []}}
 
-    campaigns_result, mappings, campaign_meta, pl_instructions = await asyncio.gather(
+    campaigns_result, campaign_meta, pl_instructions = await asyncio.gather(
         _fetch_campaigns(),
-        _fetch_mappings(),
         _fetch_meta(),
         _fetch_product_life_instructions() if not profit_only else asyncio.sleep(0, result={}),
     )
 
     return {
         "campaigns": campaigns_result or [],
-        "mappings": mappings or {},
         "campaign_meta": campaign_meta or {},
         "product_life_instructions": pl_instructions or {},
     }
@@ -3665,7 +3694,12 @@ async def api_upsert_profit_costs(req: ProfitCostsUpsertRequest):
             patch["product_cost"] = float(req.product_cost)
         if req.service_delivery_cost is not None:
             patch["service_delivery_cost"] = float(req.service_delivery_cost)
-        data = db.set_profit_costs(req.store, pid, patch)
+        cost_store = _product_costs.profit_store(req.store)
+        if req.product_cost is not None and cost_store in _product_costs.STORES:
+            # Explicit Profit Mode edits now write the same inventory cost as
+            # the cost-entry tool. Never change vendor or existing service fees.
+            await run_in_threadpool(_product_costs.save_cost, cost_store, pid, req.product_cost, False)
+        data = db.set_profit_costs(cost_store if cost_store in _product_costs.STORES else req.store, pid, patch)
         return {"data": data}
     except Exception as e:
         return {"error": str(e)}
@@ -3777,6 +3811,7 @@ def _compute_profit_card_snapshot_sync(*, store: str | None, product_id: str, st
             costs = {}
     except Exception:
         costs = {}
+    costs = _product_costs.get_profit_costs(store, pid, costs)
     product_cost = float(costs.get("product_cost") or 0)
     service_delivery_cost = float(costs.get("service_delivery_cost") or 0)
 
@@ -3866,6 +3901,7 @@ async def api_create_profit_card(req: ProfitCardCreateRequest):
             return await run_in_threadpool(_compute_profit_card_snapshot_sync, store=req.store, product_id=pid, start=s_date, end=e_date)
 
         snap = await _cached(key, 10, _compute)
+        snap = await run_in_threadpool(_product_costs.refresh_profit_snapshot, req.store, snap)
         now = datetime.utcnow().isoformat() + "Z"
         data = {"id": card_id, **(snap or {}), "created_at": now, "updated_at": now}
         saved = db.upsert_profit_card(req.store, card_id, data)
@@ -3892,6 +3928,7 @@ async def api_refresh_profit_card(card_id: str, store: str | None = None):
             return await run_in_threadpool(_compute_profit_card_snapshot_sync, store=store, product_id=pid, start=s_date, end=e_date)
 
         snap = await _cached(key, 10, _compute)
+        snap = await run_in_threadpool(_product_costs.refresh_profit_snapshot, store, snap)
         merged = dict(existing or {})
         merged.update(snap or {})
         merged["updated_at"] = datetime.utcnow().isoformat() + "Z"
@@ -4008,6 +4045,8 @@ def _compute_profit_campaign_card_sync(*, store: str | None, ad_account: str | N
         except Exception:
             pass
 
+        costs = _product_costs.get_profit_costs(store, pid, costs)
+
     price_mad = float(product.get("price_mad") or 0.0)
     paid_total = float(shopify.get("paid_orders_total") or 0.0)
     # Costs are PER PAID ORDER
@@ -4059,9 +4098,13 @@ async def api_calculate_profit_campaign_card(req: ProfitCampaignCalculateRequest
                 existing = db.get_profit_campaign_card(req.store, acct, cid) or {}
                 rng = (existing or {}).get("range") or {}
                 if isinstance(rng, dict) and str(rng.get("start") or "") == s_date and str(rng.get("end") or "") == e_date:
+                    if _product_costs.profit_store(req.store) in _product_costs.STORES:
+                        existing = await run_in_threadpool(_product_costs.refresh_profit_snapshot, req.store, existing)
+                        existing = db.upsert_profit_campaign_card(req.store, acct, cid, existing)
                     return {"data": existing}
             except Exception:
-                pass
+                if _product_costs.profit_store(req.store) in _product_costs.STORES:
+                    raise
         key = _cache_key("profit_campaign_calc", {"store": req.store or None, "ad_account": acct, "campaign_id": cid, "start": s_date, "end": e_date})
 
         async def _compute():
@@ -4069,6 +4112,7 @@ async def api_calculate_profit_campaign_card(req: ProfitCampaignCalculateRequest
 
         # Cache compute results longer; Shopify order scans are expensive for large ranges.
         snap = await _cached(key, 180, _compute)
+        snap = await run_in_threadpool(_product_costs.refresh_profit_snapshot, req.store, snap)
         now = datetime.utcnow().isoformat() + "Z"
         existing = db.get_profit_campaign_card(req.store, acct, cid) or {}
         created_at = (existing or {}).get("created_at") or now
@@ -6073,6 +6117,98 @@ async def api_get_campaign_adsets(campaign_id: str, date_preset: str | None = No
         return _meta_detail_error(e, [])
 
 
+@app.get("/api/meta/campaigns/{campaign_id}/adsets/ads")
+async def api_get_campaign_adset_ads(
+    campaign_id: str,
+    store: str | None = None,
+    ad_account: str | None = None,
+    refresh: bool = False,
+):
+    """Return resolved ad creatives (images, videos, carousels, copy) grouped by adset_id."""
+    try:
+        acct = _normalize_ad_acct_id(ad_account)
+        token = reporting_token(store, acct or ad_account)
+        with meta_access_token_scope(token):
+            identity = meta_cache_identity()
+        key = _cache_key(
+            "meta_campaign_adset_ads_v1",
+            {
+                "campaign_id": campaign_id,
+                "store": store or None,
+                "connection": identity,
+                "ad_account": acct or ad_account or None,
+            },
+        )
+
+        async def _compute():
+            return await run_in_threadpool(
+                _run_with_meta_connection,
+                token,
+                list_campaign_ads_media,
+                campaign_id,
+                ad_account_id=(acct or None),
+            )
+
+        if refresh:
+            grouped = await _compute()
+            _cache_set(key, 120, grouped)
+        else:
+            grouped = await _cached(key, 120, _compute)
+        return {"data": grouped or {}}
+    except Exception as e:
+        return _meta_detail_error(e, {})
+
+
+@app.get("/api/meta/ads/{ad_id}/playback")
+async def api_get_ad_media_playback(
+    ad_id: str,
+    video_id: str | None = None,
+    page_id: str | None = None,
+    ad_format: str | None = None,
+    store: str | None = None,
+    ad_account: str | None = None,
+    refresh: bool = False,
+):
+    """Resolve fresh playable video source and official Meta ad preview iframe for one ad."""
+    try:
+        acct = _normalize_ad_acct_id(ad_account)
+        token = reporting_token(store, acct or ad_account)
+        with meta_access_token_scope(token):
+            identity = meta_cache_identity()
+        key = _cache_key(
+            "meta_ad_playback_v1",
+            {
+                "ad_id": ad_id,
+                "video_id": video_id or None,
+                "page_id": page_id or None,
+                "ad_format": (ad_format or "").upper() or None,
+                "store": store or None,
+                "connection": identity,
+                "ad_account": acct or ad_account or None,
+            },
+        )
+
+        async def _compute():
+            return await run_in_threadpool(
+                _run_with_meta_connection,
+                token,
+                get_ad_media_playback,
+                ad_id,
+                video_id=video_id,
+                page_id=page_id,
+                ad_format=ad_format,
+            )
+
+        if refresh:
+            data = await _compute()
+            _cache_set(key, 60, data)
+        else:
+            data = await _cached(key, 60, _compute)
+        return {"data": data}
+    except Exception as e:
+        return _meta_detail_error(e, None)
+
+
 @app.get("/api/meta/campaigns/{campaign_id}/adsets/orders")
 async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, store: str | None = None, stores: str | None = None, mapping_kind: str | None = None, meta_store: str | None = None, ad_account: str | None = None):
     """Attribute Shopify orders to ad sets by matching UTM parameters.
@@ -6104,7 +6240,7 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
         token = reporting_token(connection_store, ad_account)
         with meta_access_token_scope(token):
             identity = meta_cache_identity()
-        key = _cache_key("meta_campaign_adset_orders_v13", {"campaign_id": campaign_id, "start": start, "end": end, "stores": store_list or None, "meta_store": connection_store, "mapping_kind": "product", "connection": identity, "ad_account": ad_account})
+        key = _cache_key("meta_campaign_adset_orders_v14", {"campaign_id": campaign_id, "start": start, "end": end, "stores": store_list or None, "meta_store": connection_store, "mapping_kind": "product", "connection": identity, "ad_account": ad_account})
         db_cache_key = "cache:" + key
         try:
             cached = db.get_app_setting((store_list or [store or ""])[0], db_cache_key) or {}
@@ -6227,6 +6363,8 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
             for o in (orders or []):
                 try:
                     o_campaign_id = str((o or {}).get("campaign_id") or "").strip()
+                    if o_campaign_id.isascii() and o_campaign_id.isdecimal() and o_campaign_id != campaign_id_str:
+                        continue
                     o_ad_id = str((o or {}).get("ad_id") or "").strip()
                     o_adset_id_direct = str((o or {}).get("adset_id") or "").strip()
                     utm = (o or {}).get("utm") or {}
@@ -6239,7 +6377,7 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
                     # ===== STRATEGY 0: Direct adset_id from URL =====
                     # Meta auto-tagging puts adset_id in utm_medium/utm_term
                     # Our parser extracts it as order.adset_id — most reliable match
-                    if o_adset_id_direct and (not adset_ids_set or o_adset_id_direct in adset_ids_set):
+                    if o_adset_id_direct and o_adset_id_direct in adset_ids_set:
                         _add_order(o_adset_id_direct, o, o_ad_id or None)
                         attributed = True
 
@@ -6329,36 +6467,58 @@ async def api_campaign_adset_orders(campaign_id: str, start: str, end: str, stor
 
 
 @app.get("/api/meta/campaigns/{campaign_id}/collection/orders")
-async def api_campaign_collection_orders(campaign_id: str, collection_id: str, start: str, end: str, store: str | None = None):
-    """Break down the same UTM orders shown for product campaigns by collection product."""
+async def api_campaign_collection_orders(campaign_id: str, collection_id: str, start: str, end: str, store: str | None = None, summary_only: bool = False, meta_store: str | None = None, ad_account: str | None = None):
+    """Credit a purchase to a collection from its recorded source and campaign."""
     try:
-        if not campaign_id.isdigit() or not collection_id.isdigit():
+        if not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (campaign_id, collection_id)):
             raise ValueError("A numeric campaign ID and collection ID are required")
+        report_zone = collection_report_zone()
+        collection_report_bounds(start, end, report_timezone=report_zone)
         store = _canonical_store_label(store)
-        token = reporting_token(store)
+        connection_store = _canonical_store_label(meta_store) or store
+        token = reporting_token(connection_store, ad_account)
         with meta_access_token_scope(token):
             identity = meta_cache_identity()
-        key = _cache_key("meta_campaign_collection_orders_v3", {
-            "campaign_id": campaign_id, "collection_id": collection_id,
-            "start": start, "end": end, "store": store, "connection": identity,
-        })
-
-        async def _compute():
-            product_ids, attribution = await asyncio.gather(
-                run_in_threadpool(list_product_ids_in_collection, collection_id, store=store),
-                api_campaign_adset_orders(campaign_id, start, end, store=store),
-            )
-            if attribution.get("error"):
-                if attribution.get("error_code") == "meta_rate_limited":
-                    raise MetaRateLimitError(int(attribution.get("retry_after") or 60))
-                raise RuntimeError(attribution["error"])
-            # Include __campaign__: a valid campaign UTM need not identify an ad set.
-            orders = [order for bucket in attribution.get("data", {}).values() for order in bucket.get("orders", [])]
-            order_ids = list(dict.fromkeys(str(order["order_id"]) for order in orders if order.get("order_id")))
-            order_products = await run_in_threadpool(get_order_product_ids, order_ids, store=store) if product_ids else {}
-            return collection_order_breakdown(product_ids, orders, order_products)
-
-        data = await asyncio.wait_for(_cached(key, 60, _compute), timeout=300)
+        window = {"store": store, "start": start, "end": end}
+        orders, periods = await asyncio.gather(
+            asyncio.wait_for(_cached(_cache_key("collection_source_window", window), 60,
+                lambda: run_in_threadpool(list_collection_source_orders, start, end, store=store)), timeout=240),
+            run_in_threadpool(db.collection_mapping_periods, store, campaign_id, collection_id),
+        )
+        ad_to_adset, adsets = {}, set()
+        needs_campaign = any(not o["campaign_id"] and (o["ad_id"] or o["adset_id"]) for o in orders)
+        needs_adset = not summary_only and any(o["campaign_id"] == campaign_id and o["ad_id"] and not o["adset_id"] for o in orders)
+        if needs_campaign or needs_adset:
+            hierarchy_key = _cache_key("collection_campaign_ads", {"store": connection_store, "campaign": campaign_id, "ad_account": ad_account, "connection": identity})
+            async def load_hierarchy():
+                try:
+                    return await run_in_threadpool(_run_with_meta_connection, token, campaign_source_ids, campaign_id)
+                except MetaRateLimitError:
+                    raise
+                except Exception as exc:
+                    raise RuntimeError("Meta ad sources are unavailable for this campaign") from exc
+            try:
+                ad_to_adset, adsets = await asyncio.wait_for(_cached(hierarchy_key, 90, load_hierarchy), timeout=45)
+            except (RuntimeError, asyncio.TimeoutError):
+                if needs_campaign:
+                    raise
+                # Campaign credit is known, even if Meta cannot supply its ad set.
+        data = collection_source_report(orders, campaign_id, collection_id, periods, ad_to_adset, adsets, report_timezone=report_zone)
+        data["timezone"] = report_zone.key
+        if summary_only:
+            return {"data": {k: v for k, v in data.items() if k != "orders"}}
+        product_ids = await asyncio.wait_for(_cached(
+            _cache_key("collection_product_ids", {"store": store, "collection": collection_id}), 60,
+            lambda: run_in_threadpool(list_product_ids_in_collection, collection_id, store=store, require_complete=True),
+        ), timeout=90)
+        order_ids = [str(o["order_id"]) for o in data["orders"]]
+        order_products = {}
+        if product_ids and order_ids:
+            order_products = await asyncio.wait_for(_cached(
+                _cache_key("source_order_products", {"store": store, "orders": order_ids}), 60,
+                lambda: run_in_threadpool(get_order_product_ids, order_ids, store=store),
+            ), timeout=90)
+        data.update(collection_product_breakdown(product_ids, data["orders"], order_products))
         return {"data": data}
     except asyncio.TimeoutError:
         return {"error": "collection_utm_orders_timeout", "data": {}}
