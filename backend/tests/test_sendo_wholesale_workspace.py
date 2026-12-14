@@ -1,7 +1,10 @@
 """Shared vendor workspace routes keep Sendo records and commerce provider-scoped."""
 
+import base64
 import io
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import UUID
 
 from PIL import Image
@@ -105,8 +108,8 @@ def test_catalog_pack_price_and_original_provider_branding():
     assert draft["variants"][0]["inventory"] == 5
 
 
-def test_product_creation_uses_gemini_generated_media(monkeypatch, tmp_path):
-    from app.integrations.sendo_gemini_media import IMAGE_MODEL, LISTING_MODEL, Listing
+def test_product_creation_uses_openai_generated_media(monkeypatch, tmp_path):
+    from app.integrations.sendo_openai_media import IMAGE_MODEL, LISTING_MODEL
 
     monkeypatch.setattr(media, "UPLOADS_DIR", str(tmp_path))
     monkeypatch.setattr(media, "media_origin", lambda: "https://portal.example")
@@ -131,8 +134,7 @@ def test_product_creation_uses_gemini_generated_media(monkeypatch, tmp_path):
     monkeypatch.setattr(media, "read_vendor_session", authenticated)
     monkeypatch.setattr(media, "vendor_json", vendor_json)
     monkeypatch.setattr(media, "generate_catalog_image", image_model)
-    monkeypatch.setattr(media, "analyze_listing",
-                        lambda photo, category: Listing(title="Pack", description="Orange product"))
+    monkeypatch.setattr(media, "analyze_listing", lambda photo, category: product_listing())
     with workspace_client() as client:
         endpoint = "/api/wholesale/sendo/workspace"
         source = io.BytesIO()
@@ -172,48 +174,37 @@ def test_product_creation_uses_gemini_generated_media(monkeypatch, tmp_path):
         assert len(catalog_writes) == 1
 
 
-def test_gemini_uses_its_own_credential_and_final_image(monkeypatch):
-    from types import SimpleNamespace
-    from app.integrations import sendo_gemini_media as gemini
+def product_listing():
+    from app.integrations.sendo_openai_media import Listing
 
-    calls = []
-    config_types = SimpleNamespace(
-        HttpOptions=SimpleNamespace, HttpRetryOptions=SimpleNamespace, GenerateContentConfig=SimpleNamespace,
-        ImageConfig=SimpleNamespace, Part=SimpleNamespace(from_bytes=SimpleNamespace),
+    return Listing(
+        title="Pack", description="Orange product", product_type="",
+        segment=None, season=None, collection="", tags=[], colors=["Orange"],
     )
 
-    class Client:
-        def __init__(self, **options):
-            calls.append(options)
-            self.models = self
 
-        def __enter__(self):
-            return self
+def test_openai_uses_requested_models_and_edit_settings(monkeypatch):
+    from app.integrations import sendo_openai_media as openai_media
 
-        def __exit__(self, *_):
-            return None
+    client_factory = MagicMock()
+    client = client_factory.return_value.__enter__.return_value
+    listing = product_listing()
+    client.responses.parse.return_value = SimpleNamespace(status="completed", output_parsed=listing)
+    client.images.edit.return_value = SimpleNamespace(
+        data=[SimpleNamespace(b64_json=base64.b64encode(b"edited").decode("ascii"))],
+    )
+    monkeypatch.setattr(openai_media, "OpenAI", client_factory)
 
-        def generate_content(self, **options):
-            calls.append(options)
-            if options["model"] == gemini.LISTING_MODEL:
-                return SimpleNamespace(parsed=None, text='{"title":"Pack","description":"Product"}')
-            parts = [
-                SimpleNamespace(thought=True, inline_data=SimpleNamespace(mime_type="image/jpeg", data=b"draft")),
-                SimpleNamespace(thought=False, inline_data=SimpleNamespace(mime_type="image/jpeg", data=b"final")),
-            ]
-            return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=parts))])
+    assert openai_media.analyze_listing(b"original", "general") == listing
+    analysis = client.responses.parse.call_args.kwargs
+    assert analysis["model"] == "gpt-6.2-sol"
+    assert analysis["reasoning"] == {"effort": "medium"}
+    assert analysis["text_format"] is openai_media.Listing
+    assert analysis["store"] is False
+    assert analysis["input"][0]["content"][1]["image_url"] == "data:image/jpeg;base64,b3JpZ2luYWw="
 
-    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-gemini")
-    monkeypatch.setenv("GOOGLE_API_KEY", "unrelated-google")
-    monkeypatch.setattr(gemini, "_try_import_google_genai", lambda: (SimpleNamespace(Client=Client), config_types))
-    assert gemini.generate_catalog_image(b"original") == b"final"
-    assert calls[0]["api_key"] == "synthetic-gemini"
-    assert calls[1]["model"] == "gemini-nano-banana-2.1"
-    assert calls[1]["config"].image_config.aspect_ratio == "1:1"
-    assert gemini.analyze_listing(b"original", "general").title == "Pack"
-    assert calls[3]["config"].response_schema is gemini.Listing
-
-    schema = gemini.Listing.model_json_schema()["properties"]
-    for field in ("segment", "season"):
-        choices = next(item["enum"] for item in schema[field]["anyOf"] if "enum" in item)
-        assert all(choices), "Gemini rejects empty enum options"
+    assert openai_media.generate_catalog_image(b"original") == b"edited"
+    image = client.images.edit.call_args.kwargs
+    assert image["model"] == "gpt-image-2.6-flare"
+    assert image["image"] == [("product.jpg", b"original", "image/jpeg")]
+    assert (image["quality"], image["size"], image["output_format"], image["n"]) == ("low", "1024x1024", "jpeg", 1)

@@ -16,7 +16,9 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.config import BASE_URL, UPLOADS_DIR
-from app.integrations.sendo_gemini_media import IMAGE_MODEL, LISTING_MODEL, analyze_listing, generate_catalog_image
+from app.integrations.sendo_openai_media import (
+    IMAGE_MODEL, IMAGE_QUALITY, LISTING_MODEL, analyze_listing, generate_catalog_image,
+)
 from app.sendo_wholesale import read_vendor_session, vendor_json
 from app.sendo_wholesale_workspace import SendoToken, catalog_product
 
@@ -113,7 +115,8 @@ async def analyze_photo(identity: dict, image: str, category: str):
     try:
         listing = await run_in_threadpool(lambda: analyze_listing(path.read_bytes(), category))
     except Exception as error:
-        log.warning("Gemini wholesale listing model %s failed (%s).", LISTING_MODEL, type(error).__name__)
+        log.warning("OpenAI wholesale listing %s failed (%s, status %s).", LISTING_MODEL,
+                    type(error).__name__, getattr(error, "status_code", None))
         raise HTTPException(502, "Could not generate product details. Try again or enter a title and description.") from error
     values = listing.model_dump()
     organization = main._wholesale_build_product_organization(
@@ -130,7 +133,7 @@ async def analyze_image(payload: PhotoRequest, token: SendoToken):
 
 async def generate_photo(identity: dict, source: str):
     path = owned_photo(identity, source)
-    key = hashlib.sha256(f"sendo-catalog-v2:{IMAGE_MODEL}:{path.name}".encode()).hexdigest()[:32]
+    key = hashlib.sha256(f"sendo-catalog-v2:{IMAGE_MODEL}:{IMAGE_QUALITY}:{path.name}".encode()).hexdigest()[:32]
     output_name = f"{media_prefix(identity)}{key}.jpg"
     if (Path(UPLOADS_DIR) / output_name).is_file():
         return f"{media_origin()}/uploads/{output_name}"
@@ -142,7 +145,8 @@ async def generate_photo(identity: dict, source: str):
     try:
         return await run_in_threadpool(create_image)
     except Exception as error:
-        log.warning("Gemini wholesale image model %s failed (%s).", IMAGE_MODEL, type(error).__name__)
+        log.warning("OpenAI wholesale image %s failed (%s, status %s).", IMAGE_MODEL,
+                    type(error).__name__, getattr(error, "status_code", None))
         raise HTTPException(502, "Could not generate a catalog image. Retry or upload a catalog image.") from error
 
 
